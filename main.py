@@ -44,6 +44,7 @@ os.environ["QT_FONT_DPI"] = "96" # FIX Problem for High DPI and Scale above 100%
 # ///////////////////////////////////////////////////////////////
 widgets = None
 NO_NEXT_COUNTDOWN = False
+MINIFIED = True  # Start in the right half of the screen; False uses fullscreen.
 
 # FSM Worker - Qt Wrapper
 # ///////////////////////////////////////////////////////////////
@@ -140,9 +141,9 @@ class MainWindow(QMainWindow):
         self.ui.tars_status_label.setText("Agent RUNNING")
         
         # Start STT (Speech-to-Text) subprocess
-        self.stt_process: subprocess.Popen | None = None
-        self.stt_monitor_timer = None
-        self.start_stt_subprocess()
+        #self.stt_process: subprocess.Popen | None = None
+        #self.stt_monitor_timer = None
+        #self.start_stt_subprocess()
         
         # Start ATC (Air Traffic Control) subprocess
         self.atc_process: subprocess.Popen | None = None
@@ -156,9 +157,17 @@ class MainWindow(QMainWindow):
         self.rudder_trim_process: subprocess.Popen | None = None
         self.start_rudder_trim_subprocess()
 
+        # Start Remote Control Agent subprocess
+        self.remote_control_process: subprocess.Popen | None = None
+        self.start_remote_control_subprocess()
+
+        # Start Human Autopilot subprocess
+        self.human_autopilot_process: subprocess.Popen | None = None
+        self.start_human_autopilot_subprocess()
+
         # Start Eye Tracking Calibration subprocess
-        self.eye_tracking_process: subprocess.Popen | None = None
-        self.start_eye_tracking_subprocess()
+        #self.eye_tracking_process: subprocess.Popen | None = None
+        #self.start_eye_tracking_subprocess()
         
         # Phase 6: FSM Worker and threading removed - TARS Agent now runs independently
         # All FSM logic is handled by TARS Agent subprocess
@@ -235,8 +244,22 @@ class MainWindow(QMainWindow):
 
         # SHOW APP
         # ///////////////////////////////////////////////////////////////
-        self.show()
-        self.showFullScreen()
+        if MINIFIED:
+            available = self.screen().availableGeometry()
+            dock_width = available.width() // 2
+            # Allow a half-screen window even below the designer's minimum size.
+            self.layout().setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetNoConstraint)
+            self.setMinimumSize(0, 0)
+            self.setMaximumWidth(dock_width)
+            self.setGeometry(
+                available.x() + available.width() - dock_width,
+                available.y(),
+                dock_width,
+                available.height(),
+            )
+            self.show()
+        else:
+            self.showFullScreen()
 
         # SET CUSTOM THEME
         # ///////////////////////////////////////////////////////////////
@@ -1504,6 +1527,173 @@ class MainWindow(QMainWindow):
             finally:
                 self.rudder_trim_process = None
 
+    def start_remote_control_subprocess(self):
+        """Start the Remote Control Agent as a subprocess."""
+        try:
+            project_root = Path(__file__).resolve().parent.parent / "Remote_Control_Agent"
+            remote_script = project_root / "app.py"
+
+            if not remote_script.exists():
+                print(f"⚠️  Remote Control Agent script not found at {remote_script}")
+                return
+
+            if sys.platform == "win32":
+                python_exe = project_root / ".venv" / "Scripts" / "python.exe"
+            else:
+                python_exe = project_root / ".venv" / "bin" / "python"
+
+            if not python_exe.exists():
+                python_exe = sys.executable
+                print(f"⚠️  Virtual environment Python not found, using system Python: {python_exe}")
+
+            self.remote_control_process = subprocess.Popen(
+                [str(python_exe), "-u", str(remote_script)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                cwd=str(project_root),
+            )
+
+            print(f"Remote Control Agent subprocess started (PID: {self.remote_control_process.pid})")
+            self.start_remote_control_monitor()
+
+        except Exception as e:
+            print(f"❌ Failed to start Remote Control Agent subprocess: {e}")
+            import traceback
+            traceback.print_exc()
+            self.remote_control_process = None
+
+    def start_remote_control_monitor(self):
+        """Start a background thread to monitor Remote Control subprocess output."""
+        process = self.remote_control_process
+
+        def monitor():
+            if not process or not process.stdout:
+                return
+            print("📊 Remote Control monitor thread started")
+            try:
+                for line in iter(process.stdout.readline, ""):
+                    if line:
+                        print(f"[REMOTE] {line.rstrip()}")
+                    if process.poll() is not None:
+                        break
+                exit_code = process.wait()
+                if exit_code not in (0, None):
+                    print(f"⚠️  Remote Control Agent subprocess crashed with exit code {exit_code}")
+                else:
+                    print("✅ Remote Control Agent subprocess exited normally")
+            except Exception as e:
+                print(f"❌ Error in Remote Control monitor thread: {e}")
+
+        threading.Thread(target=monitor, daemon=True).start()
+
+    def stop_remote_control_subprocess(self):
+        """Stop the Remote Control Agent subprocess gracefully."""
+        if self.remote_control_process:
+            try:
+                print("🛑 Stopping Remote Control Agent subprocess...")
+                self.remote_control_process.terminate()
+                try:
+                    self.remote_control_process.wait(timeout=5)
+                    print("✅ Remote Control Agent subprocess stopped")
+                except subprocess.TimeoutExpired:
+                    print("⚠️  Remote Control Agent subprocess didn't stop gracefully, forcing...")
+                    self.remote_control_process.kill()
+                    self.remote_control_process.wait()
+                    print("✅ Remote Control Agent subprocess killed")
+            except Exception as e:
+                print(f"❌ Error stopping Remote Control Agent subprocess: {e}")
+            finally:
+                self.remote_control_process = None
+
+    def start_human_autopilot_subprocess(self):
+        """Start the Human Autopilot as a subprocess."""
+        try:
+            project_root = Path(__file__).resolve().parent.parent / "human_autopilot"
+            autopilot_script = project_root / "autopilot.py"
+
+            if not autopilot_script.exists():
+                print(f"⚠️  Human Autopilot script not found at {autopilot_script}")
+                return
+
+            if sys.platform == "win32":
+                python_exe = project_root / ".venv" / "Scripts" / "python.exe"
+            else:
+                python_exe = project_root / ".venv" / "bin" / "python"
+
+            if not python_exe.exists():
+                # This sibling project can share the TARS virtual environment.
+                tars_root = Path(__file__).resolve().parent
+                python_exe = tars_root / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+            if not python_exe.exists():
+                python_exe = sys.executable
+                print(f"⚠️  Virtual environment Python not found, using system Python: {python_exe}")
+
+            self.human_autopilot_process = subprocess.Popen(
+                [str(python_exe), "-u", str(autopilot_script)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                cwd=str(project_root),
+            )
+
+            print(f"Human Autopilot subprocess started (PID: {self.human_autopilot_process.pid})")
+            self.start_human_autopilot_monitor()
+
+        except Exception as e:
+            print(f"❌ Failed to start Human Autopilot subprocess: {e}")
+            import traceback
+            traceback.print_exc()
+            self.human_autopilot_process = None
+
+    def start_human_autopilot_monitor(self):
+        """Start a background thread to monitor Human Autopilot subprocess output."""
+        process = self.human_autopilot_process
+
+        def monitor():
+            if not process or not process.stdout:
+                return
+            print("📊 Human Autopilot monitor thread started")
+            try:
+                for line in iter(process.stdout.readline, ""):
+                    if line:
+                        print(f"[AUTOPILOT] {line.rstrip()}")
+                    if process.poll() is not None:
+                        break
+                exit_code = process.wait()
+                if exit_code not in (0, None):
+                    print(f"⚠️  Human Autopilot subprocess crashed with exit code {exit_code}")
+                else:
+                    print("✅ Human Autopilot subprocess exited normally")
+            except Exception as e:
+                print(f"❌ Error in Human Autopilot monitor thread: {e}")
+
+        threading.Thread(target=monitor, daemon=True).start()
+
+    def stop_human_autopilot_subprocess(self):
+        """Stop the Human Autopilot subprocess gracefully."""
+        if self.human_autopilot_process:
+            try:
+                print("🛑 Stopping Human Autopilot subprocess...")
+                self.human_autopilot_process.terminate()
+                try:
+                    self.human_autopilot_process.wait(timeout=5)
+                    print("✅ Human Autopilot subprocess stopped")
+                except subprocess.TimeoutExpired:
+                    print("⚠️  Human Autopilot subprocess didn't stop gracefully, forcing...")
+                    self.human_autopilot_process.kill()
+                    self.human_autopilot_process.wait()
+                    print("✅ Human Autopilot subprocess killed")
+            except Exception as e:
+                print(f"❌ Error stopping Human Autopilot subprocess: {e}")
+            finally:
+                self.human_autopilot_process = None
+
     def start_eye_tracking_subprocess(self):
         """Start the Eye Tracking Calibration agent as a subprocess."""
         try:
@@ -1566,7 +1756,7 @@ class MainWindow(QMainWindow):
 
     def stop_eye_tracking_subprocess(self):
         """Stop the Eye Tracking Calibration subprocess gracefully."""
-        if self.eye_tracking_process:
+        if getattr(self, "eye_tracking_process", None):
             try:
                 print("🛑 Stopping Eye Tracking Calibration subprocess...")
                 self.eye_tracking_process.terminate()
@@ -1623,7 +1813,7 @@ class MainWindow(QMainWindow):
     
     def stop_stt_subprocess(self):
         """Stop the STT subprocess gracefully"""
-        if self.stt_process:
+        if getattr(self, "stt_process", None):
             try:
                 print("🛑 Stopping STT subprocess...")
                 self.stt_process.terminate()  # Send SIGTERM
@@ -1677,6 +1867,12 @@ class MainWindow(QMainWindow):
 
         # Stop Rudder Trim Agent subprocess
         self.stop_rudder_trim_subprocess()
+
+        # Stop Remote Control Agent subprocess
+        self.stop_remote_control_subprocess()
+
+        # Stop Human Autopilot subprocess
+        self.stop_human_autopilot_subprocess()
 
         # Stop Eye Tracking Calibration subprocess
         self.stop_eye_tracking_subprocess()

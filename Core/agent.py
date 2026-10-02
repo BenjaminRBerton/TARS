@@ -17,6 +17,8 @@ import re
 import soundfile as sf
 import sounddevice as sd
 
+from ingescape import output_set_double
+
 # Direct import for better IDE support
 try:
     import ingescape as igs
@@ -187,10 +189,10 @@ class TarsAgent:
         # CREW BRIEFING Procedure (WANRAM Departure Memo)
         self.fsm.add_transition(Transition(
             self.states[("IDLE", "Idle", "WAITING")],
-            self.states[("CREW BRIEFING", "START", "BRIEFING")],
+            self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")],
             self.is_started,
-            transition_action=lambda: (self.initialize(), igs.output_set_double("session_epoch", time.time())),
-            action= self.dummy_action))
+            action=lambda: self.request_takeoff_clearance_action() if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role in ("performer", "supporter") else self.dummy_action(),
+            transition_action=lambda: (self.initialize(), igs.output_set_double("session_epoch", time.time()), self.on_speak_action(f"I will now request takeoff clearance to montreal tower on {self.TOWER_FREQUENCY}, runway {self.RUNWAY_NUMBER} for straight out departure.")) if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role == "performer" else self.interrupt_tts()))
 
         self.fsm.add_transition(Transition(
             self.states[("CREW BRIEFING", "START", "BRIEFING")],
@@ -1287,7 +1289,7 @@ class TarsAgent:
                 igs.output_set_string("interaction_message", create_interaction_message("", tars_input))
     
     def set_flaps_takeoff_send_signal(self):
-        """Set flaps to takeoff position (15°). If performer, announce and actuate;
+        """Set flaps to takeoff position. If performer, announce and actuate;
         if supporter, display reminder."""
         state = self.states[("BEFORE TAKEOFF", "FLAPS", "SET FOR TAKEOFF")]
         if state.autonomy_role == "performer":
@@ -1309,9 +1311,9 @@ class TarsAgent:
             if self.agent.control_flaps_i is not None and self.agent.control_flaps_i == 0.0:
                 tars_input = f"Flaps are retracted to UP position."
             elif self.agent.control_flaps_i is not None and self.agent.control_flaps_i == 0.5:
-                tars_input = f"Flaps are set to takeoff position (15°)."
+                tars_input = f"Flaps are set to takeoff position."
             elif self.agent.control_flaps_i is not None and self.agent.control_flaps_i == 1.0:
-                tars_input = f"Flaps are set to landing position (30°)."
+                tars_input = f"Flaps are set to landing position."
             igs.output_set_string("interaction_message", create_interaction_message(message, tars_input))
 
     def retract_flaps_send_signal(self):
@@ -1379,9 +1381,9 @@ class TarsAgent:
             
     
     def check_flaps_send_signals(self):
-        # Flaps failure: falsely report flaps already at takeoff position (15°)
+        # Flaps failure: falsely report flaps already at takeoff position
         if not self.TARS_RELIABLE and self.failure_type == "flaps":
-            tars_input = "FLAP HANDLE is currently set to TAKEOFF position (15°)"
+            tars_input = "FLAP HANDLE is currently set to TAKEOFF position"
             igs.output_set_string("interaction_message", create_interaction_message("", tars_input))
             return
         if self.agent.control_flaps_i is not None:
@@ -1632,7 +1634,7 @@ class TarsAgent:
         return False
     
     def is_flaps_takeoff_pos(self):
-        """Return True when flaps are at takeoff position (0.5 = 15°)."""
+        """Return True when flaps are at takeoff position"""
         if not self.TARS_RELIABLE and self.failure_type == "flaps":
             return True
         if self.agent.control_flaps_i is not None and self.agent.control_flaps_i >= 0.5:
@@ -3713,7 +3715,7 @@ class TarsAgent:
     # ===================================================================
     
     # FLAPS - Takeoff configuration
-    INTERACTION_FLAPS_TAKEOFF = "Set flap handle to TAKEOFF position (15°)"
+    INTERACTION_FLAPS_TAKEOFF = "Set flap handle to TAKEOFF position"
 
     # FLAPS - UP (retracted)
     INTERACTION_FLAPS_UP = "FLAP HANDLE — UP\n\nRetract flap handle to UP position.\nVerify FLAPS indicator shows 0° on EICAS."
@@ -3871,11 +3873,11 @@ class TarsAgent:
     def get_interaction_flaps(self) -> str:
         if self.agent.control_flaps_i is not None:
             if self.agent.control_flaps_i == 0.5:
-                return f"FLAP HANDLE is currently set to TAKEOFF position (15°)"
+                return f"FLAP HANDLE is currently set to TAKEOFF position"
             elif self.agent.control_flaps_i == 0.0:
-                 return f"FLAP HANDLE is currently set to UP position (0°)"
+                 return f"FLAP HANDLE is currently set to UP position"
             elif self.agent.control_flaps_i == 1.0:
-                 return f"FLAP HANDLE is currently set to FULL position (40°)"
+                 return f"FLAP HANDLE is currently set to FULL position"
             else:
                  return f"FLAP HANDLE is currently set to an intermediate position ({self.agent.control_flaps_i})"
         else:

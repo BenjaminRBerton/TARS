@@ -12,7 +12,7 @@ def start_with_device_fallback(igs, port, devices=None):
     Args:
         igs: The ingescape module
         port: Port number to use
-        devices: List of device names to try (default: ["wlp0s20f3", "Wi-Fi", "A7500_NETGEAR"])
+        devices: List of device names to try (default: ["wlp0s20f3", "Wi-Fi", "Wi-Fi 2", "A7500_NETGEAR"])
     
     Returns:
         str: Name of the device that successfully started
@@ -21,7 +21,7 @@ def start_with_device_fallback(igs, port, devices=None):
         RuntimeError: If unable to start with any device
     """
     if devices is None:
-        devices = ["wlp0s20f3", "Wi-Fi", "A7500_NETGEAR"]
+        devices = ["wlp0s20f3", "Wi-Fi", "Wi-Fi 2", "A7500_NETGEAR"]
     
     for device in devices:
         print(f"Attempting to start with device: {device}")
