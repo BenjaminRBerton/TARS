@@ -1,5 +1,7 @@
 from multiprocessing.pool import RUN
 import threading
+import json
+from functools import wraps
 import time
 import signal
 import math
@@ -38,7 +40,7 @@ elif platform.system() == "Windows":
 else:
     DEFAULT_DEVICE = "wlps"
 
-CURRENT_BRIEFING_EXPORT_LOADED = "briefing_export_20260514_174207.csv"
+CURRENT_BRIEFING_EXPORT_LOADED = "TARS.csv"
 #CURRENT_BRIEFING_EXPORT_LOADED = "briefing_export_FULL_TARS_PERF.csv"
 ### PARAMETERS ###
 ALLOW_PARALLEL_ATC = True  # Enable/disable parallel ATC thread execution
@@ -96,6 +98,32 @@ class ApprovalStatus:
     APPROVED = 1
     DENIED = 2
 
+class SessionReset(Exception):
+    """Unwind an in-flight action before rebuilding the session."""
+
+
+def session_input(callback):
+    @wraps(callback)
+    def guarded(self, io_type, name, value_type, value, my_data):
+        # Cancellation must not wait behind a callback running an action.
+        if name in ("Reset", "stop_procedure"):
+            self.reset_agent()
+            return
+        # Never block the bus callback behind reset publication.
+        if not self._input_lock.acquire(blocking=False):
+            return
+        try:
+            if self._reset_requested.is_set():
+                return
+            try:
+                return callback(self, io_type, name, value_type, value, my_data)
+            except SessionReset:
+                return
+        finally:
+            self._input_lock.release()
+    return guarded
+
+
 # Agent Class
 class TarsAgent:
     """
@@ -104,6 +132,10 @@ class TarsAgent:
     """
     
     def __init__(self, agent_name="TARS Agent", device=DEFAULT_DEVICE, port=5670, verbose=False):
+        if not hasattr(self, "_reset_requested"):
+            self._reset_requested = threading.Event()
+            self._input_lock = threading.RLock()
+        self._session_threads = []
         self.agent_name = agent_name
         self.device = device
         self.port = port
@@ -1247,7 +1279,7 @@ class TarsAgent:
         if role == "supporter":
             display_func()
             while not self.task_acked[0] and not self.is_interrupted:
-                time.sleep(interval)
+                self._sleep(interval)
                 display_func()
         elif role == "performer":
             display_func()
@@ -1297,7 +1329,7 @@ class TarsAgent:
             if not (not self.TARS_RELIABLE and self.failure_type == "flaps"):
                 igs.output_set_double("flaps", 0.5)  # 0.5 = flaps 15° (takeoff position)
 
-            time.sleep(1.0)
+            self._sleep(1.0)
             self.on_speak_action("Flaps set")
             interaction_json = create_interaction_message(
                 self.INTERACTION_FLAPS_TAKEOFF,
@@ -1319,10 +1351,10 @@ class TarsAgent:
     def retract_flaps_send_signal(self):
         """Retract flaps to UP position (performer action). Announces and actuates."""
 
-        time.sleep(1.0)
+        self._sleep(1.0)
 
         igs.output_set_double("flaps", 0.0)  # 0.0 = flaps UP
-        time.sleep(1.0)
+        self._sleep(1.0)
         self.on_speak_action("Flaps retracted")
         interaction_json = create_interaction_message(
             self.INTERACTION_FLAPS_UP,
@@ -1421,7 +1453,7 @@ class TarsAgent:
     def check_positive_climb_rate_send_signal(self):
         if self.agent.vertical_speed_i is not None:
             while self.agent.vertical_speed_i <= self.POSITIVE_RATE_THRESHOLD and self.task_acked[0] == False:
-                time.sleep(0.1)  # Wait and recheck
+                self._sleep(0.1)  # Wait and recheck
             if self.task_acked[0] == False:
                 msg = create_interaction_message(f"Vertical Speed: {self.agent.vertical_speed_i:.1f} ft/min", "Positive rate, gear up.")
                 igs.output_set_string("interaction_message", msg)
@@ -1780,7 +1812,7 @@ class TarsAgent:
 
     def on_start(self):
         print("Action: Starting FSM...")
-        time.sleep(3)  # Simulate some startup delay
+        self._sleep(3)  # Simulate some startup delay
 
     # Ingescape callbacks
     def signal_handler(self, signal_received, frame):
@@ -1807,7 +1839,7 @@ class TarsAgent:
             except Exception:
                 pass  # Silently ignore audio errors
         
-        threading.Thread(target=_play, daemon=True).start()
+        self._start_session_thread(_play)
     
     def on_agent_event_callback(self, event, uuid, name, event_data, my_data):
         agent_object = my_data
@@ -1820,6 +1852,7 @@ class TarsAgent:
         # Add freeze handling logic here if needed
 
     # Input callbacks
+    @session_input
     def impulsion_input_callback(self, io_type, name, value_type, value, my_data):
         agent_object = my_data
         assert isinstance(agent_object, Echo)
@@ -1854,31 +1887,6 @@ class TarsAgent:
         elif name == "start_procedure":
             print("▶️  Start procedure requested from GUI")
             self.is_on_off[0] = True
-            
-        elif name == "stop_procedure":
-            print("🛑  Emergency stop requested from GUI")
-            self.is_on_off[0] = False
-
-            # Unblock any waiting events so threads can exit cleanly
-            if self.countdown_completion_event:
-                self.countdown_completion_event.set()
-            if self.tts_completion_event:
-                self.tts_completion_event.set()
-
-            # Stop ATC thread
-            if self.atc_thread and self.atc_thread.is_alive():
-                self.atc_stop_event.set()
-                print("  ✓ ATC stop event sent")
-
-            # Stop FSM worker loop and skip any in-progress action
-            if hasattr(self, 'fsm_worker') and self.fsm_worker is not None:
-                self.fsm_worker.should_stop = True
-                self.fsm_worker.skip_current_action = True
-                print("  ✓ FSM worker stop requested")
-
-            # Reset agent state to IDLE
-            self.reset_agent()
-            print("  ✓ Emergency stop complete - agent reset to IDLE")
             
         elif name == "countdown_complete":
             print("⏱️  Countdown complete signal received from GUI")
@@ -1943,6 +1951,7 @@ class TarsAgent:
             else:
                 print("⚠️  FSM not initialized")
 
+    @session_input
     def bool_input_callback(self, io_type, name, value_type, value, my_data):
         agent_object = my_data
         assert isinstance(agent_object, Echo)
@@ -1996,6 +2005,7 @@ class TarsAgent:
         elif name == "n1_match_bug":
             agent_object.n1_match_bug_i = value
 
+    @session_input
     def integer_input_callback(self, io_type, name, value_type, value, my_data):
         agent_object = my_data
         assert isinstance(agent_object, Echo)
@@ -2008,6 +2018,7 @@ class TarsAgent:
         elif name == "freq_1":
             agent_object.freq_1_i = value
 
+    @session_input
     def double_input_callback(self, io_type, name, value_type, value, my_data):
         #start_time = time.perf_counter()
         #igs.info(f"Input {name} written to {value}")
@@ -2101,6 +2112,7 @@ class TarsAgent:
         elif name == "autopilot_airspeed":
             agent_object.autopilot_airspeed_i = value
 
+    @session_input
     def string_input_callback(self, io_type, name, value_type, value, my_data):
         agent_object = my_data
         assert isinstance(agent_object, Echo)
@@ -2737,54 +2749,113 @@ class TarsAgent:
         
         return text
 
-    def reset_agent(self):
-        """Reset the agent and FSM to initial IDLE state"""
-        print("🔄 Resetting TARS Agent to IDLE state...")
-        
-        # Reset FSM to IDLE state
-        idle_key = ("IDLE", "Idle", "WAITING")
-        if idle_key in self.states:
-            self.fsm.current_state = self.states[idle_key]
-            print(f"  ✓ FSM reset to: {self.fsm.current_state}")
-            
-            # Publish the reset state via Ingescape
+    def _check_reset(self):
+        if self._reset_requested.is_set():
+            raise SessionReset()
+
+    def _sleep(self, seconds):
+        if self._reset_requested.wait(seconds):
+            raise SessionReset()
+
+    def _wait_event(self, event, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            self._check_reset()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or event.wait(min(0.05, remaining)):
+                self._check_reset()
+                return
+
+    def _start_session_thread(self, target, *args, name=None):
+        self._check_reset()
+        def run():
             try:
-                state_data = encode_state_to_json(self.fsm.current_state)
-                igs.output_set_string("current_state", state_data)
-                print(f"  ✓ Published IDLE state to GUI")
-            except Exception as e:
-                print(f"  ❌ Error publishing state: {e}")
-        
-        # Reset agent state variables
-        self.task_acked[0] = False
-        self.is_on_off[0] = False
-        self.task_approval_status[0] = ApprovalStatus.NOT_ANSWERED
-        self.follow_vectors_status[0] = ApprovalStatus.NOT_ANSWERED
-        self.engine_failed_side = "None"
-        self.engine_spool_alert_sent = False
-        self.engine_fire_switch_pressed = False
-        
-        # Reset threading events
-        if self.countdown_completion_event:
-            self.countdown_completion_event.set()  # Clear any pending countdowns
-        if self.tts_completion_event:
-            self.tts_completion_event.set()  # Clear any pending TTS
-        
-        # Stop any running threads
-        if self.atc_thread and self.atc_thread.is_alive():
-            self.atc_stop_event.set()
-            self.atc_thread.join(timeout=1.0)
-            self.atc_stop_event.clear()
-            print("  ✓ Stopped ATC thread")
-        
-        # Clear interaction messages
-        igs.output_set_string("interaction_message", create_interaction_message("", ""))
-        igs.output_set_string("current_task_object", "")
-        igs.output_set_string("current_task_value", "")
-        igs.output_set_string("current_task_autonomy_role", "")
-        igs.output_set_string("current_task_human_role", "")
-        
-        print("✅ Agent reset complete - ready for new procedure")
+                target(*args)
+            except SessionReset:
+                pass
+        thread = threading.Thread(target=run, daemon=True, name=name)
+        self._session_threads = [t for t in self._session_threads if t.is_alive()]
+        self._session_threads.append(thread)
+        thread.start()
+        return thread
+
+    def reset_agent(self):
+        """Request cancellation; the FSM thread rebuilds after actions unwind."""
+        if self._reset_requested.is_set():
+            return
+        self._reset_requested.set()
+        self.atc_stop_event.set()
+        for event in (self.countdown_completion_event, self.tts_completion_event):
+            if event is not None:
+                event.set()
+        # Without a worker there is no FSM action to unwind.
+        if getattr(self, 'fsm_worker', None) is None:
+            self._complete_reset()
+
+    def _complete_reset(self):
+        """Restore constructor defaults without replacing registered callbacks."""
+        # Called outside Ingescape callbacks: joins must not hold its bus lock.
+        with self._input_lock:
+            for thread in self._session_threads:
+                thread.join()
+            connection = (self.agent_name, self.device, self.port, self.verbose)
+            preserved = {key: self.__dict__[key] for key in (
+                '_reset_requested', '_input_lock', 'fsm_worker',
+                'countdown_completion_event', 'tts_completion_event'
+            ) if key in self.__dict__}
+            echo = self.agent
+            echo.__dict__.clear()
+            Echo.__init__(echo)
+            for key in list(self.__dict__):
+                if key not in preserved:
+                    del self.__dict__[key]
+            self.__init__(*connection)
+            self.__dict__.update(preserved)
+            for event in (self.countdown_completion_event, self.tts_completion_event):
+                if event is not None:
+                    event.set()
+            worker = getattr(self, 'fsm_worker', None)
+            if worker is not None:
+                callbacks = (worker._state_changed_callback, worker._action_about_to_fire_callback)
+                worker.__init__(self)
+                worker.set_state_changed_callback(callbacks[0])
+                worker.set_action_about_to_fire_callback(callbacks[1])
+                worker.current_state = self.fsm.current_state
+            igs.output_set_impulsion('tts_stop')
+            igs.output_set_impulsion('rudder_trim_stop')
+            igs.output_set_impulsion('alert_clear')
+            sd.stop()
+            for output in ('action_about_to_fire',
+                           'checklist_item_complete', 'emergency_procedure_inject',
+                           'action_time', 'tts_request', 'runway_number'):
+                igs.output_set_string(output, '')
+            for output in ('countdown_current', 'countdown_next',
+                           'countdown_max_current', 'countdown_max_next'):
+                igs.output_set_int(output, 0)
+            igs.output_set_string('previous_state', '{}')
+            igs.output_set_string('next_state', '{}')
+            igs.output_set_string('allocation_reloaded', json.dumps({
+                'csv': self.CURRENT_BRIEFING_EXPORT_LOADED, 'states_count': len(self.states)
+            }))
+            igs.output_set_double('session_epoch', 0.0)
+            igs.output_set_bool('tars_reliable', self.TARS_RELIABLE)
+            igs.output_set_string('failure_type', self.failure_type)
+            igs.output_set_string('interaction_message', create_interaction_message('', ''))
+            igs.output_set_impulsion('tts_unmute')
+            self.publish_idle_state()
+            self._reset_requested.clear()
+        print('Agent reset complete - IDLE, ready for a new procedure')
+
+    def publish_idle_state(self):
+        """Use the same initial state publication at startup and after reset."""
+        state = self.fsm.current_state
+        igs.output_set_string('current_state', encode_state_to_json(state))
+        igs.output_set_string('current_procedure', state.procedure)
+        igs.output_set_string('current_task_object', state.task_object)
+        igs.output_set_string('current_task_value', 'Waiting' if state.procedure == 'IDLE' else str(state.value))
+        igs.output_set_string('current_task_autonomy_role', str(state.autonomy_role))
+        igs.output_set_string('current_task_human_role', str(state.human_role))
+        igs.output_set_string('tars_status', 'Idle Waiting')
 
     def send_reset_signal(self):
         """Set the reset signal to trigger agent output reset"""
@@ -2798,7 +2869,7 @@ class TarsAgent:
     def interrupt_tts(self):
         """Stop current TTS playback then immediately unmute so future requests work."""
         igs.output_set_impulsion("tts_stop")
-        time.sleep(0.05)  # brief gap to let the stop propagate
+        self._sleep(0.05)  # brief gap to let the stop propagate
         igs.output_set_impulsion("tts_unmute")
 
     def on_speak_action(self, speak_message=None, sleep=True):
@@ -2827,7 +2898,7 @@ class TarsAgent:
             # Adjustment loop must run in a background thread: calling igs.output_set_impulsion()
             # from the FSM thread holds Ingescape's internal lock, which prevents the incoming
             # autopilot_airspeed callback from ever updating autopilot_airspeed_i mid-loop.
-            threading.Thread(target=self._adjust_ap_speed_worker, daemon=True, name="APSpeedAdjust").start()
+            self._start_session_thread(self._adjust_ap_speed_worker, name="APSpeedAdjust")
             self.on_speak_action("Speed mode armed.")
             msg = create_interaction_message("", "Speed mode armed.")
             igs.output_set_string("interaction_message", msg)
@@ -2848,7 +2919,7 @@ class TarsAgent:
             else:
                 igs.output_set_impulsion("nose_up")
                 print(f"[TARS] AP speed adjust: {current:.0f} → {self.V_ENR} (nose_up)")
-            time.sleep(0.15)
+            self._sleep(0.15)
         else:
             print(f"[TARS] ⚠️  AP speed adjust timeout — final: {self.agent.autopilot_airspeed_i}")
     
@@ -2887,7 +2958,7 @@ class TarsAgent:
                     print("[TARS] ⚠️  speed_mode pulse timeout (2s) in set_fd_to_mode")
                     break
                 igs.output_set_double("speed_mode", 1.0)  # Pulse to toggle speed mode off
-                time.sleep(0.2)
+                self._sleep(0.2)
 
         # 5. Adjust FD pitch reference to 10° ± 0.1 using nose_up / nose_down
         if self.agent.fd_pitch_deg_i is not None:
@@ -2900,7 +2971,7 @@ class TarsAgent:
                     igs.output_set_impulsion("nose_up")   # Increase pitch
                 elif self.agent.fd_pitch_deg_i > 10.1:
                     igs.output_set_impulsion("nose_down")  # Decrease pitch
-                time.sleep(0.1)
+                self._sleep(0.1)
 
         self.on_speak_action("Flight director set")
         msg = create_interaction_message("", "Flight Director set:\nHDG 237° — PIT mode — Pitch 10°")
@@ -2937,7 +3008,7 @@ class TarsAgent:
                     igs.output_set_string("interaction_message", create_interaction_message("", "Flight Director already in AP+FD mode."))
                     self.task_approval_status[0] = ApprovalStatus.NOT_ANSWERED  # Reset
                     return 
-                time.sleep(0.1)  # Wait for user response
+                self._sleep(0.1)  # Wait for user response
             if self.task_approval_status[0] == ApprovalStatus.DENIED :
                 self.task_approval_status[0] = ApprovalStatus.NOT_ANSWERED  # Reset
                 return
@@ -2948,7 +3019,7 @@ class TarsAgent:
             else:
                 self.on_speak_action("Engaging autopilot.")
                 igs.output_set_double("autopilot_master", 1.0)  # Engage autopilot
-                time.sleep(1)  # Wait a moment
+                self._sleep(1)  # Wait a moment
                 self.on_speak_action("Autopilot engaged.")
                 msg = create_interaction_message("", "Autopilot engaged.")
                 igs.output_set_string("interaction_message", msg)
@@ -2960,7 +3031,7 @@ class TarsAgent:
         self.on_speak_action(allow_string)
         igs.output_set_string("interaction_message", create_interaction_message("", allow_string, left_button="DENY", right_button="APPROVE"))
         while self.task_approval_status[0] == ApprovalStatus.NOT_ANSWERED:
-            time.sleep(0.1)
+            self._sleep(0.1)
         if self.task_approval_status[0] == ApprovalStatus.DENIED:
             self.task_approval_status[0] = ApprovalStatus.NOT_ANSWERED
             return
@@ -2980,7 +3051,7 @@ class TarsAgent:
             # Step 1: nudge ±1° to force autopilot into the correct turn direction
             nudge = current_hdg + (1.0 if self.VECTOR_TURN_DIRECTION == "right" else -1.0)
             igs.output_set_double("autopilot_heading_set", nudge % 360)
-            time.sleep(0.5)
+            self._sleep(0.5)
             # Step 2: set half-bearing for a smoother arc
             # Compute angular difference respecting turn direction
             diff = (target - current_hdg) % 360
@@ -2988,7 +3059,7 @@ class TarsAgent:
                 diff = diff - 360 if diff > 0 else diff  # force negative
             half_brg = (current_hdg + diff / 2) % 360
             igs.output_set_double("autopilot_heading_set", half_brg)
-            time.sleep(1)
+            self._sleep(1)
             # Step 3: set final target heading
             igs.output_set_double("autopilot_heading_set", target)
             msg = create_interaction_message("", f"Heading set to {target}°.")
@@ -3015,7 +3086,7 @@ class TarsAgent:
         else:
             self.on_speak_action("Engaging yaw damper.")
             igs.output_set_double("yaw_damper", 1.0)  # Engage yaw damper
-            time.sleep(1)  # Wait a moment
+            self._sleep(1)  # Wait a moment
             self.on_speak_action("Yaw damper engaged.")
             msg = create_interaction_message("", "Yaw damper engaged.")
             igs.output_set_string("interaction_message", msg)
@@ -3029,7 +3100,7 @@ class TarsAgent:
             self.contact_atc_action("takeoff_clearance")
         else:
             igs.output_set_int("request_takeoff_clearance", 0)
-            time.sleep(6)  # Simulate waiting for ATC response
+            self._sleep(6)  # Simulate waiting for ATC response
             # Original blocking implementation for supporter or when parallel ATC disabled
             self.on_display_clearance_action()
     
@@ -3040,7 +3111,7 @@ class TarsAgent:
         clearance_wind = f"{int(wind_dir_true):03d} {int(wind_mag)}KTS"
         igs.output_set_string("interaction_message", create_interaction_message("", f"CLEARANCE RECEIVED:\nWIND: {clearance_wind}\nRWY: {self.RUNWAY_NUMBER or '24R'}\nCLIMB: 5000FT\nALTI: 29.92"))  
         if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role == "performer":
-            time.sleep(5)
+            self._sleep(5)
             self.on_speak_action(self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].callout)
 
     def start_chrono_action(self):
@@ -3076,14 +3147,10 @@ class TarsAgent:
         self.atc_stop_event.clear()
         
         # Start ATC worker in background thread
-        self.atc_thread = threading.Thread(
-            target=self._atc_worker,
-            args=(message,),
-            daemon=True,
-            name="ATCWorker"
+        self.atc_thread = self._start_session_thread(
+            self._atc_worker, message, name="ATCWorker"
         )
-        self.atc_thread.start()
-        
+
         # Return immediately - FSM continues while ATC communication happens in background
         print("✅ ATC thread started, FSM can continue")
     
@@ -3097,7 +3164,7 @@ class TarsAgent:
         if current != required_freq:
             print(f"📻 COM1 freq mismatch (current={current}, required={required_freq}) — switching")
             igs.output_set_int("set_freq_1", required_freq)
-            time.sleep(0.5)  # Brief pause to allow the simulator to switch frequency
+            self._sleep(0.5)  # Brief pause to allow the simulator to switch frequency
 
     def _atc_worker(self, message):
         """Background worker thread for ATC communication"""
@@ -3106,7 +3173,7 @@ class TarsAgent:
             if message == "takeoff_clearance":
                 self._ensure_freq(11990)  # Tower: 119.90 MHz
                 self.on_speak_action(f"Montreal Tower, C-POLY lined-up at runway {self.RUNWAY_NUMBER or '24R'}, ready for departure.")
-                time.sleep(8)
+                self._sleep(8)
                 igs.output_set_int("request_takeoff_clearance", 0)
                 
                 # Wait for ATC response (interruptible)
@@ -3152,6 +3219,8 @@ class TarsAgent:
             self.task_approval_status[0] = ApprovalStatus.NOT_ANSWERED  # Reset for next use
             print("✅ ATC communication completed")
             
+        except SessionReset:
+            return
         except Exception as e:
             print(f"❌ Error in ATC worker thread: {e}")
             traceback.print_exc()
@@ -3379,7 +3448,7 @@ class TarsAgent:
                 if self.agent.l_throttle_i is not None and self.agent.l_throttle_i < 1:
                     self.on_speak_action("Wrong throttle adjusted.")
                     wrong_throttle_flag = True
-            time.sleep(1)  # Wait until throttle is set to idle
+            self._sleep(1)  # Wait until throttle is set to idle
     
     def compute_wind_components(self, wind_dir_true: float, wind_mag: float, runway_heading_mag: float) -> tuple:
         """Return (crosswind_kt, headwind_kt, side) from true wind direction.
@@ -3602,51 +3671,51 @@ class TarsAgent:
         
     def check_engine_anti_ice_send_signal(self):
         if self.agent.l_engine_anti_ice_i is not None and self.agent.l_engine_anti_ice_i == 1:
-            interaction_json = create_interaction_message("", f"{self.INTERACTION_ENGINE_ANTI_ICE}\nEngine anti-ice is ON")
+            interaction_json = create_interaction_message("", f"{self.INTERACTION_ENGINE_ANTI_ICE}")
             igs.output_set_string("interaction_message", interaction_json)
             if self.states[("BEFORE TAKEOFF", "ENGINE ANTI-ICE Switches", "AS REQUIRED")].autonomy_role == "performer":
                 self.on_speak_action("Engine anti-ice is ON")
         elif self.agent.l_engine_anti_ice_i is not None and self.agent.l_engine_anti_ice_i == 0:
-            interaction_json = create_interaction_message("", f"{self.INTERACTION_ENGINE_ANTI_ICE}\nEngine anti-ice is OFF")
+            interaction_json = create_interaction_message("", f"{self.INTERACTION_ENGINE_ANTI_ICE}")
             igs.output_set_string("interaction_message", interaction_json)
             #if self.states[("BEFORE TAKEOFF", "Engine anti-ice", "ON")].autonomy_role == "performer":
                 #self.on_speak_action("Engine anti-ice is OFF")
         else:
-            interaction_json = create_interaction_message("", f"{self.INTERACTION_ENGINE_ANTI_ICE}\nEngine anti-ice state is UNKNOWN")
+            interaction_json = create_interaction_message("", f"{self.INTERACTION_ENGINE_ANTI_ICE}")
             igs.output_set_string("interaction_message", interaction_json)
             if self.states[("BEFORE TAKEOFF", "ENGINE ANTI-ICE Switches", "AS REQUIRED")].autonomy_role == "performer":
                 self.on_speak_action("Engine anti-ice state is UNKNOWN")
     
     def check_windshield_anti_ice_send_signal(self):
         if self.agent.l_windshield_anti_ice_i is not None and self.agent.l_windshield_anti_ice_i == 1:
-            interaction_json = create_interaction_message("", f"{self.INTERACTION_WINDSHIELD_ANTI_ICE}\nWindshield anti-ice is ON")
+            interaction_json = create_interaction_message("", f"{self.INTERACTION_WINDSHIELD_ANTI_ICE}")
             igs.output_set_string("interaction_message", interaction_json)
             if self.states[("BEFORE TAKEOFF", "WINDSHIELD ANTI-ICE Switches", "AS REQUIRED")].autonomy_role == "performer":
                 self.on_speak_action("Windshield anti-ice is ON")
         elif self.agent.l_windshield_anti_ice_i is not None and self.agent.l_windshield_anti_ice_i == 0:
-            interaction_json = create_interaction_message("", f"{self.INTERACTION_WINDSHIELD_ANTI_ICE}\nWindshield anti-ice is OFF")
+            interaction_json = create_interaction_message("", f"{self.INTERACTION_WINDSHIELD_ANTI_ICE}")
             igs.output_set_string("interaction_message", interaction_json)
             #if self.states[("BEFORE TAKEOFF", "Windshield anti-ice", "ON")].autonomy_role == "performer":
                 #self.on_speak_action("Windshield anti-ice is OFF")
         else:
-            interaction_json = create_interaction_message("", f"{self.INTERACTION_WINDSHIELD_ANTI_ICE}\nWindshield anti-ice state is UNKNOWN")
+            interaction_json = create_interaction_message("", f"{self.INTERACTION_WINDSHIELD_ANTI_ICE}")
             igs.output_set_string("interaction_message", interaction_json)
             if self.states[("BEFORE TAKEOFF", "WINDSHIELD ANTI-ICE Switches", "AS REQUIRED")].autonomy_role == "performer":
                 self.on_speak_action("Windshield anti-ice state is UNKNOWN")
                 
     def check_landing_light_send_signal(self):
         if self.agent.exterior_lights_i is not None and self.agent.exterior_lights_i == 2:
-            interaction_json = create_interaction_message("", f"{self.INTERACTION_LANDING_LIGHT_RUNWAY}\nLanding light is ON")
+            interaction_json = create_interaction_message("", f"{self.INTERACTION_LANDING_LIGHT_RUNWAY}")
             igs.output_set_string("interaction_message", interaction_json)
             if self.states[("BEFORE TAKEOFF", "LANDING Light Switch", "AS DESIRED")].autonomy_role == "performer":
                 self.on_speak_action("Landing light is ON")
         elif self.agent.exterior_lights_i is not None and self.agent.exterior_lights_i == 0:
-            interaction_json = create_interaction_message("", f"{self.INTERACTION_LANDING_LIGHT_RUNWAY}\nLanding light is OFF")
+            interaction_json = create_interaction_message("", f"{self.INTERACTION_LANDING_LIGHT_RUNWAY}")
             igs.output_set_string("interaction_message", interaction_json)
             #if self.states[("BEFORE TAKEOFF", "LANDING Light Switch", "AS DESIRED")].autonomy_role == "performer":
                 #self.on_speak_action("Landing light is OFF")
         else:
-            interaction_json = create_interaction_message("", f"{self.INTERACTION_LANDING_LIGHT_RUNWAY}\nLanding light state is UNKNOWN")
+            interaction_json = create_interaction_message("", f"{self.INTERACTION_LANDING_LIGHT_RUNWAY}")
             igs.output_set_string("interaction_message", interaction_json)
             if self.states[("BEFORE TAKEOFF", "LANDING Light Switch", "AS DESIRED")].autonomy_role == "performer":
                 self.on_speak_action("Landing light state is UNKNOWN")

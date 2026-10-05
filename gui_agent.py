@@ -762,6 +762,20 @@ class GUIAgent(QObject):
         # If returning to IDLE, clear the speech log
         if state_data.get('task_object') == 'Idle' and state_data.get('procedure') == 'IDLE':
             self._reset_speech_log_signal.emit()
+            self._pending_wind_dialog_open = False
+            self.main_window._previous_state_obj = None
+            self.main_window.previous_state = None
+            self.main_window.next_state = None
+            if self._chrono_dlg is not None:
+                self._chrono_dlg.reject()
+            for page_name in ('home', 'flight'):
+                page = self.main_window.page_manager.get_page(page_name)
+                for prefix in ('current', 'next'):
+                    getattr(page, prefix + '_countdown_timer').stop()
+                    setattr(page, prefix + '_countdown_value', 0)
+                    setattr(page, prefix + '_countdown_max', 0)
+                page._task_cancelled = False
+                page._button_in_override_mode = False
 
         is_chrono_start = (
             state.procedure == "ENGINE FIRE"

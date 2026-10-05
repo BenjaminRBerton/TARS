@@ -158,8 +158,8 @@ class MainWindow(QMainWindow):
         self.start_rudder_trim_subprocess()
 
         # Start Remote Control Agent subprocess
-        self.remote_control_process: subprocess.Popen | None = None
-        self.start_remote_control_subprocess()
+        #self.remote_control_process: subprocess.Popen | None = None
+        #self.start_remote_control_subprocess()
 
         # Start Human Autopilot subprocess
         self.human_autopilot_process: subprocess.Popen | None = None

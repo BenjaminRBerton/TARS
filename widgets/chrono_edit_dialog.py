@@ -330,6 +330,8 @@ class ChronoEditDialog(QDialog):
         return self._stack.currentIndex() == self._PHASE_RUN
 
     def _start_countdown(self):
+        if getattr(self, "_closed", False):
+            return
         s = self._value()
         if s <= 0:
             return
@@ -365,6 +367,11 @@ class ChronoEditDialog(QDialog):
     def _abort(self):
         self._timer.stop()
         self.reject()
+
+    def done(self, result):
+        self._closed = True
+        self._timer.stop()
+        super().done(result)
 
     def closeEvent(self, event):
         self._timer.stop()

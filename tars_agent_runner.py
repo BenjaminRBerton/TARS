@@ -232,7 +232,7 @@ def main():
     
     def on_tts_speaking_changed(ioType, name, valueType, value, myData):
         """Called when TTS agent's is_speaking output changes"""
-        if tars_agent is None:
+        if tars_agent is None or tars_agent._reset_requested.is_set():
             return
             
         # Track when TTS speaking transitions from True to False
@@ -248,20 +248,6 @@ def main():
                 tars_agent.tts_completion_event.set()
     
     igs.observe_input("tts_is_speaking", on_tts_speaking_changed, None)
-    
-    # Initialize outputs after a short delay to ensure agent is fully started
-    def initialize_outputs():
-        """Initialize Ingescape outputs once agent is ready"""
-        igs.output_set_string("current_procedure", "IDLE")
-        igs.output_set_string("current_task_object", "Idle")
-        igs.output_set_string("current_task_value", "Waiting")
-        igs.output_set_string("current_task_autonomy_role", "None")
-        igs.output_set_string("current_task_human_role", "None")
-        print(f"📤 Published current_state: IDLE - Idle")
-    
-    # Schedule output initialization for 1 second after agent start
-    timer = threading.Timer(1.0, initialize_outputs)
-    timer.start()
     
     # Set up FSM worker callbacks to publish via Ingescape
     def on_state_changed(state):
@@ -280,7 +266,7 @@ def main():
                 except Exception as e:
                     pass  # Silently ignore audio errors
             
-            threading.Thread(target=play_swipe_sound, daemon=True).start()
+            tars_agent._start_session_thread(play_swipe_sound)
             
             # Publish current state
             # Determine transition condition kind: 'waiting' if the only exit is
@@ -378,6 +364,8 @@ def main():
     # Store fsm_worker reference on agent for task cancellation
     tars_agent.fsm_worker = fsm_worker
     
+    tars_agent.publish_idle_state()
+
     fsm_thread = threading.Thread(target=fsm_worker.run, daemon=True)
     fsm_thread.start()
     print("✅ FSM Worker started in background thread")

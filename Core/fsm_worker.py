@@ -99,6 +99,17 @@ class FSMWorker:
         self.should_stop = True
 
     def run(self):
+        from Core.agent import SessionReset
+        while True:
+            try:
+                self._run_session()
+            except SessionReset:
+                pass
+            if not self.agent._reset_requested.is_set():
+                return
+            self.agent._complete_reset()
+
+    def _run_session(self):
         """
         Main FSM execution loop
         This method runs continuously until stopped
@@ -106,6 +117,7 @@ class FSMWorker:
         fsm = self.agent.fsm
         
         while not self.should_stop and not self.agent.is_interrupted:
+            self.agent._check_reset()
             # Performance monitoring
             self.loop_count += 1
             current_time = time.perf_counter()
@@ -143,6 +155,7 @@ class FSMWorker:
                     if condition_time > 0.1:  # 100ms threshold
                         print(f"WARNING: Slow condition check for {t.from_state.procedure} {t.from_state.task_object} {t.from_state.value} -> {t.to_state.procedure} {t.to_state.task_object} {t.to_state.value}: {condition_time*1000:.2f}ms")
                     
+                    self.agent._check_reset()
                     if condition_result or self.force_override:
                         is_override = self.force_override
                         if is_override:
@@ -160,6 +173,7 @@ class FSMWorker:
                             try:
                                 t.transition_action()
                             except Exception as e:
+                                self.agent._check_reset()
                                 print(f"ERROR in transition_action: {e}")
                                 traceback.print_exc()
                             trans_action_time = self.stop_performance_timer("transition_action", trans_action_start)
@@ -170,8 +184,10 @@ class FSMWorker:
                                 try:
                                     igs.output_set_string("action_time", f"transition_action:{trans_action_time*1000:.2f}")
                                 except Exception as e:
+                                    self.agent._check_reset()
                                     print(f"Error setting action_time output: {e}")
                         
+                        self.agent._check_reset()
                         # Change state
                         fsm.current_state = t.to_state
                         self.current_state = fsm.current_state
@@ -202,15 +218,17 @@ class FSMWorker:
                                     try:
                                         igs.output_set_string("action_time", f"delay_before_action:{delay*1000:.2f}")
                                     except Exception as e:
+                                        self.agent._check_reset()
                                         print(f"Error setting action_time output: {e}")
                                 # Use agent's countdown event for waiting
                                 if hasattr(self.agent, 'countdown_completion_event') and self.agent.countdown_completion_event is not None:
                                     self.agent.countdown_completion_event.clear()
-                                    self.agent.countdown_completion_event.wait(timeout=delay + 2)
+                                    self.agent._wait_event(self.agent.countdown_completion_event, delay + 2)
                                 else:
                                     # Fallback to simple sleep
-                                    time.sleep(delay)
+                                    self.agent._sleep(delay)
                             
+                            self.agent._check_reset()
                             # Only emit callback if action is not being skipped
                             if not self.skip_current_action:
                                 # Notify right before action fires (after countdown completes)
@@ -228,6 +246,7 @@ class FSMWorker:
                                 try:
                                     action_result = t.action()
                                 except Exception as e:
+                                    self.agent._check_reset()
                                     print(f"ERROR in action: {e}")
                                     traceback.print_exc()
                                     action_result = False
@@ -237,30 +256,35 @@ class FSMWorker:
                                     try:
                                         igs.output_set_string("action_time", f"action:{action_time*1000:.2f}")
                                     except Exception as e:
+                                        self.agent._check_reset()
                                         print(f"Error setting action_time output: {e}")
                             
+                            self.agent._check_reset()
                             # If it was a speech action, wait for TTS to complete
                             if action_result is True and self.agent.tts_completion_event:
                                 print(f"⏳ Waiting for TTS to complete...")
                                 wait_start = time.time()
-                                self.agent.tts_completion_event.wait(timeout=30)  # Block until TTS finishes (30s max)
+                                self.agent._wait_event(self.agent.tts_completion_event, 30)  # Block until TTS finishes (30s max)
                                 wait_time = time.time() - wait_start
                                 print(f"✅ TTS completed after {wait_time:.2f}s")
                                 if igs is not None:
                                     try:
                                         igs.output_set_string("action_time", f"tts_time:{wait_time*1000:.2f}")
                                     except Exception as e:
+                                        self.agent._check_reset()
                                         print(f"Error setting action_time output: {e}")
                             
+                            self.agent._check_reset()
                             # Wait after action
                             delay = self.get_delay_after_action(fsm.current_state)
                             if delay and delay > 0:
                                 print(f"⏳ Waiting {delay}s after action (delay_after_action)")
-                                time.sleep(delay + 0.2)  # + 0.2 delay for UI
+                                self.agent._sleep(delay + 0.2)  # + 0.2 delay for UI
                                 if igs is not None:
                                     try:
                                         igs.output_set_string("action_time", f"delay_after_action:{delay*1000:.2f}")
                                     except Exception as e:
+                                        self.agent._check_reset()
                                         print(f"Error setting action_time output: {e}")
                         
                         # Reset action_performed flag for next use
@@ -283,7 +307,7 @@ class FSMWorker:
                 self.last_task_acked_state = current_acked
             
             # Small sleep to prevent tight loop (allows other operations to run)
-            time.sleep(0.05)  # 50ms sleep = 20 checks per second
+            self.agent._sleep(0.05)  # 50ms sleep = 20 checks per second
             
     def _handle_failed_acknowledgment(self, current_state):
         """
