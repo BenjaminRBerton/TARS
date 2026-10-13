@@ -317,6 +317,22 @@ class HomePage(TaskPageBase):
         return super().eventFilter(obj, event)
     
     def _setup_task_timeline(self):
+        """Rebuild tabs without interpreting programmatic changes as pilot jumps."""
+        tab_widget = getattr(self.widgets, 'stack_tab_container', None)
+        if tab_widget is None:
+            return
+        previous = getattr(self, '_programmatic_tab_switch', False)
+        self._programmatic_tab_switch = True
+        try:
+            with QtCore.QSignalBlocker(tab_widget):
+                self._rebuild_task_timeline()
+        finally:
+            self._programmatic_tab_switch = previous
+        if not getattr(self, '_timeline_tab_handler_connected', False):
+            tab_widget.currentChanged.connect(self._on_tab_changed_by_user)
+            self._timeline_tab_handler_connected = True
+
+    def _rebuild_task_timeline(self):
         """Setup the task timeline widget with tabs for each procedure"""
         # Get the tab widget from UI (stack_tab_container)
         if not hasattr(self.widgets, 'stack_tab_container'):
@@ -408,8 +424,6 @@ class HomePage(TaskPageBase):
         
         print(f"Created {len(self.task_timeline_widgets)} normal procedure timeline tabs")
 
-        # Connect tab change for BASELINE manual procedure switching
-        tab_widget.currentChanged.connect(self._on_tab_changed_by_user)
 
         self._create_checklists_tabs(agent.checklists)
 

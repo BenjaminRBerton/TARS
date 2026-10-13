@@ -36,10 +36,12 @@ class ResetTests(unittest.TestCase):
         self.thread = None
 
     def tearDown(self):
-        if self.thread is not None:
-            self.agent.fsm_worker.stop()
-            self.thread.join(2)
-            self.assertFalse(self.thread.is_alive())
+        worker = getattr(self.agent, 'fsm_worker', None)
+        if worker is not None:
+            worker.stop()
+            if worker._thread is not None:
+                worker._thread.join(2)
+                self.assertFalse(worker._thread.is_alive())
 
     def wait_for(self, condition):
         deadline = time.monotonic() + 3
@@ -91,6 +93,7 @@ class ResetTests(unittest.TestCase):
         agent.fsm.transitions[0].action_performed = True
         agent.states[('IDLE', 'Idle', 'WAITING')].autonomy_role = 'performer'
         agent.reset_agent()
+        self.wait_for(lambda: not agent._reset_requested.is_set())
         self.assert_idle()
         self.assertIs(agent.agent, echo)  # Ingescape callback userdata remains valid.
         self.assertIs(agent.tts_completion_event, event)
@@ -176,6 +179,155 @@ class ResetTests(unittest.TestCase):
         self.assertTrue(entered.wait(2))
         self.request_and_wait()
         self.assertTrue(self.thread.is_alive())
+
+    def jump(self, state):
+        self.agent.string_input_callback(None, 'force_state_jump', None, json.dumps({
+            'procedure': state.procedure, 'task_object': state.task_object, 'value': state.value
+        }), self.agent.agent)
+
+    def jump_target(self, action=None):
+        target = State('JUMP', '', '', '', 'Jump target', 'WAIT', autonomy_role='supporter')
+        self.agent.states[('JUMP', 'Jump target', 'WAIT')] = target
+        self.agent.fsm.transitions.append(Transition(self.agent.fsm.current_state, target,
+                                                    lambda: False, action=action))
+        return target
+
+    def test_jump_publishes_before_waiting_and_accepts_acknowledgment(self):
+        entered, completed = threading.Event(), threading.Event()
+        def action():
+            entered.set()
+            while not self.agent.is_acked():
+                self.agent._sleep(0.01)
+            completed.set()
+        self.agent.fsm.transitions = []
+        target = self.jump_target(action)
+        self.jump(target)
+        self.assertTrue(entered.wait(2))
+        self.assertEqual(self.agent.fsm.current_state, target)
+        self.assertEqual(self.outputs['current_task_object'], 'Jump target')
+        self.assertEqual(self.outputs['current_task_value'], 'WAIT')
+        self.assertEqual(self.outputs['current_procedure'], 'JUMP')
+        self.assertEqual(self.outputs['current_task_autonomy_role'], 'supporter')
+        self.assertEqual(json.loads(self.outputs['current_state'])['task_object'], 'Jump target')
+        self.assertEqual(self.outputs['next_state'], '{}')
+        self.assertEqual(self.outputs['countdown_current'], 0)
+        self.agent.impulsion_input_callback(None, 'task_acknowledged', None, None, self.agent.agent)
+        self.assertTrue(completed.wait(2))
+
+    def test_jump_cancels_old_transition_after_its_condition_returns(self):
+        entered, release = threading.Event(), threading.Event()
+        old_action = Mock()
+        def condition():
+            entered.set()
+            release.wait(2)
+            return True
+        initial = self.agent.fsm.current_state
+        old_target = State('OLD', '', '', '', 'Old target', 'RUN')
+        self.agent.fsm.transitions = [Transition(initial, old_target, condition, old_action)]
+        target = self.jump_target()
+        self.agent.fsm_worker = FSMWorker(self.agent)
+        self.thread = self.agent.fsm_worker.start()
+        self.assertTrue(entered.wait(2))
+        self.jump(target)
+        release.set()
+        self.wait_for(lambda: self.agent.fsm.current_state == target)
+        time.sleep(0.1)
+        self.assertEqual(self.agent.fsm.current_state, target)
+        old_action.assert_not_called()
+        self.assertNotIn(('current_task_object', 'Old target'), self.writes)
+
+    def test_reset_cancels_waiting_jump_action(self):
+        entered = threading.Event()
+        stale_output = Mock()
+        def action():
+            entered.set()
+            self.agent._sleep(30)
+            stale_output()
+        self.agent.fsm.transitions = []
+        target = self.jump_target(action)
+        self.jump(target)
+        self.assertTrue(entered.wait(2))
+        self.request_and_wait()
+        time.sleep(0.1)
+        stale_output.assert_not_called()
+        self.assert_idle()
+
+    def test_reset_recovers_stopped_worker(self):
+        self.start_worker(lambda: None)
+        self.wait_for(lambda: self.agent.fsm.current_state.procedure == 'TEST')
+        self.agent.fsm_worker.stop()
+        self.thread.join(2)
+        self.assertFalse(self.thread.is_alive())
+        self.request_and_wait()
+        self.assertTrue(self.agent.fsm_worker._thread.is_alive())
+
+    def test_audio_cleanup_failure_does_not_block_reset_publication(self):
+        with patch('Core.agent.sd.stop', side_effect=RuntimeError('Audio unavailable')):
+            self.request_and_wait()
+        self.assert_idle()
+        self.assertFalse(self.agent._reset_requested.is_set())
+
+    def test_commands_during_reset_are_not_dropped(self):
+        target = self.agent.states[('FINISHED', 'Finished', 'COMPLETED')]
+        with self.agent._input_lock:
+            self.agent.reset_agent()
+            self.jump(target)
+        self.wait_for(lambda: not self.agent._reset_requested.is_set())
+        self.assertEqual(self.agent.fsm.current_state.procedure, 'FINISHED')
+        self.assertEqual(self.outputs['current_task_object'], 'Finished')
+
+    def test_reset_supersedes_queued_jump(self):
+        with self.agent._input_lock:
+            target = self.jump_target()
+            self.jump(target)
+            self.agent.reset_agent()
+        self.wait_for(lambda: not self.agent._reset_requested.is_set())
+        self.assert_idle()
+        self.assertNotIn(('current_task_object', 'Jump target'), self.writes)
+
+    def test_condition_exception_does_not_kill_worker_or_disable_reset(self):
+        attempted = threading.Event()
+        def bad_condition():
+            attempted.set()
+            raise TypeError('Unavailable sensor')
+        self.agent.fsm.transitions = [Transition(self.agent.fsm.current_state,
+                                               State('TEST', '', '', '', 'Task', 'RUN'), bad_condition)]
+        self.agent.fsm_worker = FSMWorker(self.agent)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.thread = self.agent.fsm_worker.start()
+            self.assertTrue(attempted.wait(2))
+            self.request_and_wait()
+        self.assertTrue(self.thread.is_alive())
+
+    def test_immediate_gui_response_to_jump_publication_is_accepted(self):
+        original_write = self.bus.output_set_string.side_effect
+        def write(name, value):
+            original_write(name, value)
+            if name == 'current_state' and json.loads(value)['procedure'] == 'JUMP':
+                self.agent.impulsion_input_callback(None, 'task_acknowledged', None, None, self.agent.agent)
+        self.bus.output_set_string.side_effect = write
+        self.agent.popup_active = True  # Previous task's modal is being closed.
+        self.agent.fsm.transitions = []
+        target = self.jump_target()
+        self.jump(target)
+        self.wait_for(lambda: self.outputs.get('current_procedure') == 'JUMP')
+        self.wait_for(lambda: self.agent.task_acked[0])
+
+    def test_jump_to_idle_clears_start_latch(self):
+        self.agent.is_on_off[0] = True
+        idle = self.agent.states[('IDLE', 'Idle', 'WAITING')]
+        self.jump(idle)
+        self.wait_for(lambda: not self.agent._reset_requested.is_set())
+        time.sleep(0.1)
+        self.assert_idle()
+
+    def test_invalid_jump_does_not_interrupt_current_execution(self):
+        for payload in ('not json', '[]', '{}', json.dumps({
+                'procedure': 'MISSING', 'task_object': 'Unknown', 'value': 'WAIT'})):
+            self.agent.request_state_jump(payload)
+        self.assertFalse(self.agent._reset_requested.is_set())
+        self.assertFalse(self.agent._control_queue)
+        self.assertIsNone(getattr(self.agent, 'fsm_worker', None))
 
 
 if __name__ == '__main__':

@@ -770,6 +770,8 @@ class GUIAgent(QObject):
                 self._chrono_dlg.reject()
             for page_name in ('home', 'flight'):
                 page = self.main_window.page_manager.get_page(page_name)
+                if page is None:
+                    continue
                 for prefix in ('current', 'next'):
                     getattr(page, prefix + '_countdown_timer').stop()
                     setattr(page, prefix + '_countdown_value', 0)
@@ -782,6 +784,8 @@ class GUIAgent(QObject):
             and state.task_object == "Chrono"
             and state.value == "START"
         )
+        if self._chrono_dlg is not None and not is_chrono_start:
+            self._chrono_dlg.reject()
         self._show_chrono_button = is_chrono_start
         self._chrono_autonomy_role = state.autonomy_role if is_chrono_start else ""
         self._chrono_delay_before_action = state.delay_before_action if is_chrono_start else 0
@@ -796,6 +800,7 @@ class GUIAgent(QObject):
         if self._wind_edit_dlg is not None and not is_wind_check:
             self._wind_edit_dlg.reject()
 
+        self.main_window.agent.fsm.current_state = state
         # Call MainWindow's update_state method
         self.main_window.update_state(state)
 

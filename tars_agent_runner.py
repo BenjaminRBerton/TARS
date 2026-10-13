@@ -255,92 +255,12 @@ def main():
         from Core.message_protocol import encode_state_to_json
         import ingescape as igs
         
-        try:
-            # Play swipe sound effect asynchronously
-            def play_swipe_sound():
-                try:
-                    sound_path = os.path.join(project_root, "sounds", "swipe_sfx.mp3")
-                    if os.path.exists(sound_path):
-                        data, samplerate = sf.read(sound_path)
-                        sd.play(data, samplerate)
-                except Exception as e:
-                    pass  # Silently ignore audio errors
-            
-            tars_agent._start_session_thread(play_swipe_sound)
-            
-            # Publish current state
-            # Determine transition condition kind: 'waiting' if the only exit is
-            # is_acked() for the current autonomy_role, else 'sensing'.
-            transition_kind = determine_transition_kind(tars_agent, state)
-            
-            state_json = encode_state_to_json(state, transition_kind=transition_kind)
-            igs.output_set_string("current_state", state_json)
-            igs.output_set_string("current_procedure", state.procedure)
-            igs.output_set_string("interaction_message", "")
-            igs.output_set_string("current_task_object", state.task_object)
-            igs.output_set_string("current_task_value", str(state.value))
-            igs.output_set_string("current_task_autonomy_role", str(state.autonomy_role))
-            igs.output_set_string("current_task_human_role", str(state.human_role))
-            print(f"📤 Published current_state: {state.procedure} - {state.task_object}")
-            
-            # Publish previous state (from FSM history)
-            if tars_agent is not None:
-                if hasattr(tars_agent.fsm, 'state_history') and len(tars_agent.fsm.state_history) > 0:
-                    previous_state = tars_agent.fsm.state_history[-1]
-                    previous_json = encode_state_to_json(previous_state)
-                    igs.output_set_string("previous_state", previous_json)
-                    print(f"📤 Published previous_state: {previous_state.procedure} - {previous_state.task_object}")
-            
-            # Publish next state (find transition from current state)
-            next_state = None
-            if tars_agent is not None:
-                for transition in tars_agent.fsm.transitions:
-                    if transition is None:  # Skip None transitions
-                        continue
-                    if transition.from_state == state:
-                        next_state = transition.to_state
-                        break
-            
-            if next_state:
-                next_json = encode_state_to_json(next_state)
-                igs.output_set_string("next_state", next_json)
-                print(f"📤 Published next_state: {next_state.procedure} - {next_state.task_object}")
-                
-                # Publish countdown values
-                # Current countdown: delay_before_action
-                try:
-                    current_delay = state.delay_before_action
-                    if current_delay and str(current_delay).replace('.','',1).isdigit():
-                        current_seconds = int(float(current_delay))
-                        igs.output_set_int("countdown_current", current_seconds)
-                        igs.output_set_int("countdown_max_current", current_seconds)
-                        print(f"📤 Published countdown_current: {current_seconds}s")
-                except (ValueError, TypeError, AttributeError):
-                    igs.output_set_int("countdown_current", 0)
-                    igs.output_set_int("countdown_max_current", 0)
-                
-                # Next countdown: current delay_after + next delay_before
-                try:
-                    current_delay_after = state.delay_after_action
-                    next_delay_before = next_state.delay_before_action
-                    
-                    # Calculate total if numeric
-                    current_after = int(float(current_delay_after)) if current_delay_after and str(current_delay_after).replace('.','',1).isdigit() else 0
-                    next_before = int(float(next_delay_before)) if next_delay_before and str(next_delay_before).replace('.','',1).isdigit() else 0
-                    total_next = current_after + next_before
-                    
-                    igs.output_set_int("countdown_next", total_next)
-                    igs.output_set_int("countdown_max_next", total_next)
-                    print(f"📤 Published countdown_next: {total_next}s")
-                except (ValueError, TypeError, AttributeError):
-                    igs.output_set_int("countdown_next", 0)
-                    igs.output_set_int("countdown_max_next", 0)
-            
-        except Exception as e:
-            print(f"Error publishing state: {e}")
-            import traceback
-            traceback.print_exc()
-    
+        transition_kind = determine_transition_kind(tars_agent, state)
+        tars_agent.publish_state(state, transition_kind=transition_kind)
+        if not tars_agent._reset_requested.is_set():
+            tars_agent._best_effort(tars_agent._play_sound_async, "swipe_sfx.mp3")
+        print(f"Published current_state: {state.procedure} - {state.task_object}")
+
     def on_action_about_to_fire(state):
         """Publish action about to fire notification via Ingescape"""
         from Core.message_protocol import encode_state_to_json
@@ -357,7 +277,7 @@ def main():
             print(f"Error publishing action about to fire: {e}")
     
     # Start FSM worker in background thread  
-    fsm_worker = FSMWorkerCore(tars_agent)
+    fsm_worker = getattr(tars_agent, "fsm_worker", None) or FSMWorkerCore(tars_agent)
     fsm_worker.set_state_changed_callback(on_state_changed)
     fsm_worker.set_action_about_to_fire_callback(on_action_about_to_fire)
     
@@ -366,13 +286,14 @@ def main():
     
     tars_agent.publish_idle_state()
 
-    fsm_thread = threading.Thread(target=fsm_worker.run, daemon=True)
-    fsm_thread.start()
+    fsm_thread = fsm_worker.start()
     print("✅ FSM Worker started in background thread")
     
     # Keep the process alive
     try:
         while not is_interrupted:
+            if tars_agent._reset_requested.is_set():
+                fsm_worker.start()  # Recover a worker that stopped just as a command arrived.
             time.sleep(0.1)
     except KeyboardInterrupt:
         print("\n🛑 TARS Agent shutting down...")

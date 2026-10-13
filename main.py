@@ -583,6 +583,14 @@ class MainWindow(QMainWindow):
         try:
             self.agent.states = self.agent.create_states_from_csv(csv_path)
             self.agent.checklists = self.agent.create_checklists_from_states(self.agent.states)
+            for transition in self.agent.fsm.transitions:
+                if transition is None:
+                    continue
+                for endpoint in ('from_state', 'to_state'):
+                    old_state = getattr(transition, endpoint)
+                    key = (old_state.procedure, old_state.task_object, old_state.value)
+                    if key in self.agent.states:
+                        setattr(transition, endpoint, self.agent.states[key])
             self.agent.CURRENT_BRIEFING_EXPORT_LOADED = csv_filename
             # Update TARS picture condition from CSV name (e.g. "TARP-S.csv" → "TARP-S")
             _KNOWN_CONDITIONS = {"TARS", "TARP-S", "TARP-F", "TARC"}

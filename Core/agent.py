@@ -1,5 +1,6 @@
 from multiprocessing.pool import RUN
 import threading
+from collections import deque
 import json
 from functools import wraps
 import time
@@ -109,6 +110,9 @@ def session_input(callback):
         if name in ("Reset", "stop_procedure"):
             self.reset_agent()
             return
+        if name == "force_state_jump":
+            self.request_state_jump(value)
+            return
         # Never block the bus callback behind reset publication.
         if not self._input_lock.acquire(blocking=False):
             return
@@ -135,6 +139,8 @@ class TarsAgent:
         if not hasattr(self, "_reset_requested"):
             self._reset_requested = threading.Event()
             self._input_lock = threading.RLock()
+            self._control_lock = threading.RLock()
+            self._control_queue = deque()
         self._session_threads = []
         self.agent_name = agent_name
         self.device = device
@@ -198,7 +204,8 @@ class TarsAgent:
         
         # ATC thread management for parallel communication
         self.atc_thread = None
-        self.atc_stop_event = threading.Event()
+        if not hasattr(self, "atc_stop_event"):
+            self.atc_stop_event = threading.Event()
         
         # Countdown completion event - will be set by external coordinator
         self.countdown_completion_event = None
@@ -219,13 +226,27 @@ class TarsAgent:
         #------------------------------------------ CREW BRIEFING  ----------------------------------------------------------#
         ###----------------------------------------------------------------------------------------------------------------###
         # CREW BRIEFING Procedure (WANRAM Departure Memo)
+        #self.fsm.add_transition(Transition(
+            #self.states[("IDLE", "Idle", "WAITING")],
+            #self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")],
+            #self.is_started,
+            #action=lambda: self.request_takeoff_clearance_action() if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role in ("performer", "supporter") else self.dummy_action(),
+            #transition_action=lambda: (self.initialize(), igs.output_set_double("session_epoch", time.time()), self.on_speak_action(f"I will now request takeoff clearance to montreal tower on {self.TOWER_FREQUENCY}, runway {self.RUNWAY_NUMBER} for straight out departure.")) if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role == "performer" else self.interrupt_tts()))
+
         self.fsm.add_transition(Transition(
             self.states[("IDLE", "Idle", "WAITING")],
-            self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")],
+            self.states[("TAKEOFF", "CAS", "CHECK CLEAR")],
             self.is_started,
-            action=lambda: self.request_takeoff_clearance_action() if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role in ("performer", "supporter") else self.dummy_action(),
-            transition_action=lambda: (self.initialize(), igs.output_set_double("session_epoch", time.time()), self.on_speak_action(f"I will now request takeoff clearance to montreal tower on {self.TOWER_FREQUENCY}, runway {self.RUNWAY_NUMBER} for straight out departure.")) if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role == "performer" else self.interrupt_tts()))
+            transition_action=lambda: self.allow_transition() if self.states[("LINE-UP AND HOLD", "Select Altitude", "PRESET AS CLEARED")].autonomy_role == "performer" else self.is_acked(),
+            action= lambda: self.dummy_action()))
 
+        # self.fsm.add_transition(Transition(
+        #     self.states[("IDLE", "Idle", "WAITING")],
+        #     self.states[("ENG FAILURE DURING TAKEOFF", "Obstacles", "CHECK Clear")],
+        #     self.is_started,
+        #     transition_action=lambda: self.allow_transition() or self.is_acked(),
+        #     action= lambda: self.dummy_action()))
+                
         self.fsm.add_transition(Transition(
             self.states[("CREW BRIEFING", "START", "BRIEFING")],
             self.states[("CREW BRIEFING", "Weather", "BRIEF")],
@@ -525,7 +546,7 @@ class TarsAgent:
         self.fsm.add_transition(Transition(
             self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "ENGAGE")], 
             self.states[("ENG FAILURE DURING TAKEOFF", "Alarm", "ANNOUNCE")], 
-            lambda: self.is_slip_skid_centered() or self.task_approval_status[0] == ApprovalStatus.DENIED or self.flight_director_mode == 2 or self.is_acked() if self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "ENGAGE")].autonomy_role in ("supporter", "performer") else self.is_acked(),
+            lambda: ( self.is_slip_skid_centered() and self.flight_director_mode == 2) or self.task_approval_status[0] == ApprovalStatus.DENIED or self.flight_director_mode == 2 or self.is_acked() if self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "ENGAGE")].autonomy_role in ("supporter", "performer") else self.is_acked(),
             action=lambda: igs.output_set_string("alert", create_alert_message(self.get_alert_engine_fire(), "red")) if self.states[("ENG FAILURE DURING TAKEOFF", "Alarm", "ANNOUNCE")].autonomy_role in ("supporter", "performer") else self.dummy_action(),
             transition_action=lambda: (self.on_speak_action(self.states[("ENG FAILURE DURING TAKEOFF", "Alarm", "ANNOUNCE")].callout), igs.output_set_string("interaction_message", create_interaction_message("", self.get_alarm_callout()))) if self.states[("ENG FAILURE DURING TAKEOFF", "Alarm", "ANNOUNCE")].autonomy_role in ("performer", "supporter") else self.dummy_action()))
         
@@ -2237,73 +2258,6 @@ class TarsAgent:
             except (json.JSONDecodeError, KeyError) as e:
                 print(f"❌ Invalid update_allocation payload: {e}")
 
-        elif name == "force_state_jump":
-            # User clicked on checklist or timeline - force jump to that state
-            if not value or not value.strip():
-                return
-            import json
-            try:
-                state_info = json.loads(value)
-                procedure = state_info.get("procedure")
-                task_object = state_info.get("task_object")
-                value_str = state_info.get("value")
-                
-                print(f"🎯 Force state jump: {procedure} - {task_object} - {value_str}")
-                
-                # Find the matching state in TarsAgent.states (self.states, not agent_object)
-                target_state = None
-                task_key = (procedure, task_object, value_str)
-                if task_key in self.states:
-                    target_state = self.states[task_key]
-                
-                if target_state:
-                    print(f"✅ Jumping to state: {target_state.procedure} {target_state.task_object} {target_state.value}")
-                    
-                    # Find the "normal" transition that leads to the target state
-                    # This is the transition where to_state == target_state
-                    incoming_transition = None
-                    for t in self.fsm.transitions:
-                        if t and t.to_state == target_state:
-                            incoming_transition = t
-                            break
-                    
-                    # Execute the actions from the "normal" workflow transition
-                    if incoming_transition:
-                        print(f"  → Executing workflow from {incoming_transition.from_state.task_object} to {target_state.task_object}")
-                        
-                        # Execute transition_action if present
-                        if hasattr(incoming_transition, 'transition_action') and incoming_transition.transition_action:
-                            print(f"  → Executing transition_action")
-                            try:
-                                incoming_transition.transition_action()
-                            except Exception as e:
-                                print(f"ERROR in transition_action during jump: {e}")
-                                import traceback
-                                traceback.print_exc()
-                        
-                        # Execute action if present
-                        if incoming_transition.action:
-                            print(f"  → Executing action")
-                            try:
-                                incoming_transition.action()
-                            except Exception as e:
-                                print(f"ERROR in action during jump: {e}")
-                                import traceback
-                                traceback.print_exc()
-                    
-                    # Now jump to the target state
-                    self.fsm.current_state = target_state
-                    # Clear any stale acknowledgment so the first item of the new procedure
-                    # doesn't auto-fire (e.g. a check pressed on a BASELINE-blocked transition)
-                    self.task_acked[0] = False
-                    # Publish the new state
-                    from Core.message_protocol import encode_state_to_json
-                    igs.output_set_string("current_state", encode_state_to_json(target_state))
-                else:
-                    print(f"⚠️ State not found for: {task_key}")
-            except json.JSONDecodeError as e:
-                print(f"❌ Invalid JSON in force_state_jump: {e}")
-            
         elif name == "speech_input":
             agent_object.speech_input_i = value
             
@@ -2779,18 +2733,47 @@ class TarsAgent:
         thread.start()
         return thread
 
+    def _queue_control(self, kind, key=None):
+        # The bus callback only records commands. The worker owns state changes.
+        with self._control_lock:
+            if kind == 'reset':
+                self._control_queue.clear()  # Reset supersedes earlier jumps.
+            self._control_queue.append((kind, key))
+            self._reset_requested.set()
+            self.atc_stop_event.set()
+            for event in (self.countdown_completion_event, self.tts_completion_event):
+                if event is not None:
+                    event.set()
+            worker = getattr(self, 'fsm_worker', None)
+            if worker is None:
+                from Core.fsm_worker import FSMWorker
+                worker = self.fsm_worker = FSMWorker(self)
+        worker.start()
+
     def reset_agent(self):
-        """Request cancellation; the FSM thread rebuilds after actions unwind."""
-        if self._reset_requested.is_set():
+        """Cancel old execution and queue a fresh session on the FSM worker."""
+        self._queue_control('reset')
+
+    def request_state_jump(self, payload):
+        """Validate the request without running workflow actions on the bus."""
+        try:
+            data = json.loads(payload)
+            key = tuple(data[name] for name in ('procedure', 'task_object', 'value'))
+            if not all(isinstance(part, str) for part in key):
+                raise ValueError('State keys must be strings')
+            if not self._reset_requested.is_set() and key not in self.states:
+                raise ValueError(f'State not found: {key}')
+        except (ValueError, TypeError, KeyError) as error:
+            print(f'Invalid force_state_jump: {error}')
             return
-        self._reset_requested.set()
-        self.atc_stop_event.set()
-        for event in (self.countdown_completion_event, self.tts_completion_event):
-            if event is not None:
-                event.set()
-        # Without a worker there is no FSM action to unwind.
-        if getattr(self, 'fsm_worker', None) is None:
-            self._complete_reset()
+        self._queue_control('jump', key)
+
+    @staticmethod
+    def _best_effort(callback, *args):
+        try:
+            callback(*args)
+        except Exception as error:
+            print(f'Cleanup/output failed: {error}')
 
     def _complete_reset(self):
         """Restore constructor defaults without replacing registered callbacks."""
@@ -2800,7 +2783,7 @@ class TarsAgent:
                 thread.join()
             connection = (self.agent_name, self.device, self.port, self.verbose)
             preserved = {key: self.__dict__[key] for key in (
-                '_reset_requested', '_input_lock', 'fsm_worker',
+                '_reset_requested', '_input_lock', '_control_lock', '_control_queue', 'atc_stop_event', 'fsm_worker',
                 'countdown_completion_event', 'tts_completion_event'
             ) if key in self.__dict__}
             echo = self.agent
@@ -2821,41 +2804,59 @@ class TarsAgent:
                 worker.set_state_changed_callback(callbacks[0])
                 worker.set_action_about_to_fire_callback(callbacks[1])
                 worker.current_state = self.fsm.current_state
-            igs.output_set_impulsion('tts_stop')
-            igs.output_set_impulsion('rudder_trim_stop')
-            igs.output_set_impulsion('alert_clear')
-            sd.stop()
+            self._best_effort(igs.output_set_impulsion, 'tts_stop')
+            self._best_effort(igs.output_set_impulsion, 'rudder_trim_stop')
+            self._best_effort(igs.output_set_impulsion, 'alert_clear')
+            self._best_effort(sd.stop)
             for output in ('action_about_to_fire',
                            'checklist_item_complete', 'emergency_procedure_inject',
                            'action_time', 'tts_request', 'runway_number'):
-                igs.output_set_string(output, '')
+                self._best_effort(igs.output_set_string, output, '')
             for output in ('countdown_current', 'countdown_next',
                            'countdown_max_current', 'countdown_max_next'):
-                igs.output_set_int(output, 0)
-            igs.output_set_string('previous_state', '{}')
-            igs.output_set_string('next_state', '{}')
-            igs.output_set_string('allocation_reloaded', json.dumps({
+                self._best_effort(igs.output_set_int, output, 0)
+            self._best_effort(igs.output_set_string, 'previous_state', '{}')
+            self._best_effort(igs.output_set_string, 'next_state', '{}')
+            self._best_effort(igs.output_set_string, 'allocation_reloaded', json.dumps({
                 'csv': self.CURRENT_BRIEFING_EXPORT_LOADED, 'states_count': len(self.states)
             }))
-            igs.output_set_double('session_epoch', 0.0)
-            igs.output_set_bool('tars_reliable', self.TARS_RELIABLE)
-            igs.output_set_string('failure_type', self.failure_type)
-            igs.output_set_string('interaction_message', create_interaction_message('', ''))
-            igs.output_set_impulsion('tts_unmute')
+            self._best_effort(igs.output_set_double, 'session_epoch', 0.0)
+            self._best_effort(igs.output_set_bool, 'tars_reliable', self.TARS_RELIABLE)
+            self._best_effort(igs.output_set_string, 'failure_type', self.failure_type)
+            self._best_effort(igs.output_set_string, 'interaction_message', create_interaction_message('', ''))
+            self._best_effort(igs.output_set_impulsion, 'tts_unmute')
             self.publish_idle_state()
-            self._reset_requested.clear()
         print('Agent reset complete - IDLE, ready for a new procedure')
 
+    def publish_state(self, state, transition_kind=None):
+        """Publish a complete snapshot for normal transitions, jumps, and reset."""
+        def seconds(value):
+            try:
+                return max(0, int(float(value)))
+            except (ValueError, TypeError):
+                return 0
+        previous = self.fsm.state_history[-1] if self.fsm.state_history else None
+        following = self.fsm.get_next_state_preview()
+        write = lambda name, value: self._best_effort(igs.output_set_string, name, value)
+        write('current_procedure', state.procedure)
+        write('current_task_object', state.task_object)
+        write('current_task_value', 'Waiting' if state.procedure == 'IDLE' else str(state.value))
+        write('current_task_autonomy_role', str(state.autonomy_role))
+        write('current_task_human_role', str(state.human_role))
+        write('previous_state', encode_state_to_json(previous) if previous else '{}')
+        write('next_state', encode_state_to_json(following) if following else '{}')
+        current_delay = seconds(state.delay_before_action)
+        next_delay = seconds(state.delay_after_action) + seconds(following.delay_before_action) if following else 0
+        for name, value in (('countdown_current', current_delay), ('countdown_max_current', current_delay),
+                            ('countdown_next', next_delay), ('countdown_max_next', next_delay)):
+            self._best_effort(igs.output_set_int, name, value)
+        write('interaction_message', create_interaction_message('', ''))
+        # Publish the current-state notification after its companion outputs.
+        write('current_state', encode_state_to_json(state, transition_kind=transition_kind))
+
     def publish_idle_state(self):
-        """Use the same initial state publication at startup and after reset."""
-        state = self.fsm.current_state
-        igs.output_set_string('current_state', encode_state_to_json(state))
-        igs.output_set_string('current_procedure', state.procedure)
-        igs.output_set_string('current_task_object', state.task_object)
-        igs.output_set_string('current_task_value', 'Waiting' if state.procedure == 'IDLE' else str(state.value))
-        igs.output_set_string('current_task_autonomy_role', str(state.autonomy_role))
-        igs.output_set_string('current_task_human_role', str(state.human_role))
-        igs.output_set_string('tars_status', 'Idle Waiting')
+        self.publish_state(self.fsm.current_state, transition_kind='waiting')
+        self._best_effort(igs.output_set_string, 'tars_status', 'Idle Waiting')
 
     def send_reset_signal(self):
         """Set the reset signal to trigger agent output reset"""
