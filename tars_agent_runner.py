@@ -9,6 +9,7 @@ import sys
 import os
 import time
 import threading
+import ast
 import inspect
 import re
 from pathlib import Path
@@ -163,6 +164,16 @@ def determine_transition_kind(agent, state) -> str:
             # Cannot inspect: conservative — performers/supporters get 'sensing'
             return "sensing" if role in ("performer", "supporter") else "waiting"
 
+        # Some conditions branch on another task's role (e.g. rudder trim
+        # branches on SET SPD MODE). Use that role for CHECK visibility too.
+        role_reference = re.search(r'self\.states\[(\([^\]]+\))\]\.autonomy_role', src)
+        if role_reference:
+            try:
+                key = ast.literal_eval(role_reference.group(1))
+                role = agent.states[key].autonomy_role
+            except (ValueError, SyntaxError, KeyError, AttributeError):
+                pass
+
         return _classify_condition_source(src, role)
 
     return "waiting"
@@ -290,13 +301,20 @@ def main():
     print("✅ FSM Worker started in background thread")
     
     # Keep the process alive
+    next_trim_heartbeat = 0.0
     try:
         while not is_interrupted:
+            now = time.monotonic()
+            if now >= next_trim_heartbeat:
+                igs.output_set_impulsion("rudder_trim_heartbeat")
+                next_trim_heartbeat = now + 0.5
             if tars_agent._reset_requested.is_set():
                 fsm_worker.start()  # Recover a worker that stopped just as a command arrived.
             time.sleep(0.1)
     except KeyboardInterrupt:
         print("\n🛑 TARS Agent shutting down...")
+    finally:
+        igs.output_set_impulsion("rudder_trim_stop")
     
     print("👋 TARS Agent stopped")
     return 0

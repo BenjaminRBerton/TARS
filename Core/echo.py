@@ -53,7 +53,6 @@ class Echo(metaclass=Singleton):
         self.fuel_boost_l_i = None
         self.fuel_boost_r_i = None
         self.test_knob_i = None
-        self.autopilot_heading_set_i = None
         self.yaw_damper_i = None
         self.l_ign_switch_i = None
         self.r_ign_switch_i = None
@@ -90,7 +89,7 @@ class Echo(metaclass=Singleton):
         self.speed_mode_o = None
         self.heading_mode_o = None
         self.autopilot_master_o = None
-        self.autopilot_heading_set_o = None
+        self.heading_sel_o = None
         self.autopilot_state_o = None
         self.yaw_damper_o = None
         self.trim_rudder_o = None
@@ -152,13 +151,13 @@ class Echo(metaclass=Singleton):
             igs.output_set_double("autopilot_master", self._autopilot_masterO)
     
     @property
-    def autopilot_heading_setO(self):
-        return self._autopilot_heading_setO
-    @autopilot_heading_setO.setter
-    def autopilot_heading_setO(self, value):
-        self._autopilot_heading_setO = value
-        if self._autopilot_heading_setO is not None:
-            igs.output_set_double("autopilot_heading_set", self._autopilot_heading_setO)
+    def heading_selO(self):
+        return self._heading_selO
+    @heading_selO.setter
+    def heading_selO(self, value):
+        self._heading_selO = value
+        if self._heading_selO is not None:
+            igs.output_set_int("heading_sel", int(round(self._heading_selO)) % 360)
     
     @property
     def autopilot_stateO(self):

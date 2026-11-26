@@ -45,6 +45,7 @@ class GUIAgent(QObject):
     _tars_status_signal = Signal(str)  # Status label text update
     _allocation_reloaded_signal = Signal(str)  # CSV filename after TARS reloads allocation
     _external_task_acked_signal = Signal()  # joystick task_acknowledged routed through GUI
+    _wind_editor_input_signal = Signal(str, int)  # field name, value; delivered on GUI thread
     _condition_changed_signal = Signal(str)  # condition input → switch TARS persona images
     _trim_rudder_signal = Signal(float)  # RudderTrimAgent trim_rudder value → trim indicator
     
@@ -93,6 +94,7 @@ class GUIAgent(QObject):
         self._trim_rudder_signal.connect(self.main_window.on_trim_rudder_value)
         self._allocation_reloaded_signal.connect(self.main_window.on_allocation_reloaded)
         self._condition_changed_signal.connect(main_window.on_condition_changed)
+        self._wind_editor_input_signal.connect(self._on_wind_editor_input)
         
         # Connect MainWindow user action signals to TARS inputs
         self._connect_ui_to_tars()
@@ -130,6 +132,8 @@ class GUIAgent(QObject):
         igs.input_create("tars_status", igs.STRING_T, None)  # TARS status text for the GUI label
         igs.input_create("allocation_reloaded", igs.STRING_T, None)  # JSON: {csv, states_count} when TARS reloads
         igs.input_create("task_acknowledged", igs.IMPULSION_T, None)  # joystick/external ack routed through GUI
+        igs.input_create("wind_dir_input", igs.DOUBLE_T, None)  # Open wind editor: magnetic degrees
+        igs.input_create("wind_speed_input", igs.DOUBLE_T, None)  # Open wind editor: knots
         igs.input_create("condition", igs.STRING_T, None)  # persona selector: TARS | TARP-F | TARP-S | TARC
         igs.input_create("trim_rudder_value", igs.DOUBLE_T, None)  # RudderTrimAgent current trim position
         
@@ -155,6 +159,8 @@ class GUIAgent(QObject):
         igs.observe_input("tars_status", self._on_tars_status_input, None)
         igs.observe_input("allocation_reloaded", self._on_allocation_reloaded_input, None)
         igs.observe_input("task_acknowledged", self._on_ext_task_acknowledged_input, None)
+        igs.observe_input("wind_dir_input", self._on_wind_editor_value_input, None)
+        igs.observe_input("wind_speed_input", self._on_wind_editor_value_input, None)
         igs.observe_input("condition", self._on_condition_input, None)
         igs.observe_input("trim_rudder_value", self._on_trim_rudder_input, None)
         self._external_task_acked_signal.connect(self._on_external_task_acknowledged)
@@ -232,6 +238,29 @@ class GUIAgent(QObject):
                     print(f"⚠️ Unknown condition value: '{condition}'")
         except Exception as e:
             print(f"Error processing condition: {e}")
+
+    def _on_wind_editor_value_input(self, io_type, name, value_type, value, my_data):
+        """Forward numeric wind edits from Ingescape to the GUI thread."""
+        try:
+            numeric_value = int(value)
+            if name == "wind_dir_input":
+                numeric_value %= 360
+            elif name == "wind_speed_input":
+                numeric_value = max(0, min(999, numeric_value))
+            else:
+                return
+            self._wind_editor_input_signal.emit(name, numeric_value)
+        except (TypeError, ValueError, OverflowError):
+            print(f"Ignoring invalid wind editor input {name}: {value!r}")
+
+    def _on_wind_editor_input(self, name: str, value: int):
+        """Update only the open editor; closed-dialog inputs are ignored."""
+        if self._wind_edit_dlg is None:
+            return
+        if name == "wind_dir_input":
+            self._wind_edit_dlg.set_direction(value)
+        elif name == "wind_speed_input":
+            self._wind_edit_dlg.set_magnitude(value)
 
     def _on_ext_task_acknowledged_input(self, io_type, name, value_type, value, my_data):
         """Ingescape thread: joystick sent task_acknowledged — route through main thread."""

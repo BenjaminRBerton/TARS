@@ -258,14 +258,14 @@ def integer_input_callback(io_type, name, value_type, value, my_data):
                 if interruptible_sleep(value):
                     print("🚫 declare_mayday: initial delay cancelled by Reset")
                     return
-                agent_object.speech_output_o = f"C-POLY, Montréal-Tower, roger-Mayday. Continue-runway-heading. You-are-cleared-to-return-to-runway-{active_runway}-to-land. Emergency-vehicles-are-standing-by."
+                agent_object.speech_output_o = f"C-POLY-Montreal-Tower,-roger-Mayday.-Continue-runway-heading.-You-are-cleared-to-return-to-runway-{active_runway}-to-land.-Emergency-vehicles-are-standing-by."
                 play_audio_async(_MAYDAY_AUDIO.get(active_runway, _MAYDAY_AUDIO["24R"]))
             elif name == "declare_panpan":
                 print(f"📡 Received: {name} with delay={value}s (runway={active_runway})")
                 if interruptible_sleep(value):
                     print("🚫 declare_panpan: initial delay cancelled by Reset")
                     return
-                agent_object.speech_output_o = "C-POLY, Montréal-Tower, roger-Pan-Pan. Continue-runway-heading. what are your intentions?"
+                agent_object.speech_output_o = "C-POLY,-Montreal-Tower,-roger-Pan-Pan.-Continue-runway-heading.-what-are-your-intentions?"
                 play_audio_async("audio/panpan_no_vectors.mp3")
             elif name == "request_vectors":
                 print(f"📡 Received: {name} with delay={value}s (runway={active_runway})")
@@ -273,13 +273,13 @@ def integer_input_callback(io_type, name, value_type, value, my_data):
                     print("🚫 request_vectors: initial delay cancelled by Reset")
                     return
                 if active_runway == "24R":
-                    agent_object.speech_output_o = f"C-POLY, Montréal-Tower, roger. Turn right heading 330 descend to 3000 feet expect ILS runway {active_runway}."
+                    agent_object.speech_output_o = f"C-POLY, Montreal-Tower, roger. Turn-right-heading-330 descend-to-3000-feet expect-ILS-runway-{active_runway}."
                     play_audio_async(_VECTORS_AUDIO["24R"])
                 elif active_runway == "24L":
-                    agent_object.speech_output_o = f"C-POLY, Montréal-Tower, roger. Turn left heading 150 descend to 3000 feet expect ILS runway {active_runway}."
+                    agent_object.speech_output_o = f"C-POLY, Montreal-Tower, roger. Turn-left-heading-150 descend-to-3000-feet expect-ILS-runway-{active_runway}."
                     play_audio_async(_VECTORS_AUDIO["24L"])
                 elif active_runway == "06R":
-                    agent_object.speech_output_o = f"C-POLY, Montréal-Tower, roger. Turn right heading 150 descend to 3000 feet expect ILS runway {active_runway}."
+                    agent_object.speech_output_o = f"C-POLY, Montreal-Tower, roger. Turn-right-heading-150 descend-to-3000-feet expect-ILS-runway-{active_runway}."
                     play_audio_async(_VECTORS_AUDIO["06R"])
             elif name == "request_takeoff_clearance":
                 print(f"📡 Received: {name} with delay={value}s (runway={active_runway})")
@@ -287,7 +287,7 @@ def integer_input_callback(io_type, name, value_type, value, my_data):
                     print("🚫 request_takeoff_clearance: initial delay cancelled by Reset")
                     return
                 if active_runway == "24R":
-                    agent_object.speech_output_o = f"C-POLY, Montreal-Tower, wind-two-niner-zero-at-four, altimeter-two-niner-niner-two, cleared-for-takeoff runway-two-four-right, climb-to-five-thousand."
+                    agent_object.speech_output_o = f"C-POLY, Montreal-Tower, wind-one-niner-zero-at-four, altimeter-two-niner-niner-two, cleared-for-takeoff runway-two-four-right, climb-to-five-thousand."
                 elif active_runway == "24L":
                     agent_object.speech_output_o = f"C-POLY, Montreal-Tower, wind-one-niner-zero-at-four, altimeter-two-niner-niner-two, cleared-for-takeoff runway-two-four-left, climb-to-five-thousand."
                 elif active_runway == "06R":

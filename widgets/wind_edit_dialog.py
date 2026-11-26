@@ -578,6 +578,18 @@ class WindEditDialog(QDialog):
     # ------------------------------------------------------------------
     # Pre-fill
     # ------------------------------------------------------------------
+    def set_direction(self, direction: int):
+        """Set magnetic direction without changing the speed or active digit."""
+        for i, ch in enumerate(f"{int(direction) % 360:03d}"):
+            self._boxes[i].set_digit(ch)
+        self._update_compass()
+
+    def set_magnitude(self, magnitude: int):
+        """Set speed in knots, limited to the editor's three-digit range."""
+        for i, ch in enumerate(f"{max(0, min(999, int(magnitude))):03d}"):
+            self._boxes[3 + i].set_digit(ch)
+        self._update_compass()
+
     def _load_initial(self, direction: int, magnitude: int):
         # Direction: zero-pad to 3 digits
         d_str = f"{max(0, min(359, direction)):03d}"

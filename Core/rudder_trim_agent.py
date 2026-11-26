@@ -4,6 +4,7 @@ Rudder Trim Agent - Standalone Ingescape Agent for autonomous rudder trimming.
 
 Inputs:
   - start_trim   (IMPULSION_T): trigger to begin trimming towards slip == 0
+  - tars_heartbeat (IMPULSION_T): TARS liveness lease, required to trim
   - slip         (DOUBLE_T):    current slip/skid value from the aircraft
 
 Output:
@@ -39,6 +40,7 @@ TRIM_STEP = 0.1                  # How much trim to add per loop iteration
 TRIM_MAX = 5.0                   # Safety clamp on absolute trim value
 LOOP_INTERVAL = 0.5              # Seconds between iterations
 STABILITY_REQUIRED = 3.0         # Seconds of stability before announcing done
+HEARTBEAT_TIMEOUT = 3.0          # Stop adjustments after loss of TARS heartbeat
 
 
 class RudderTrimAgent:
@@ -57,24 +59,50 @@ class RudderTrimAgent:
         self.current_trim: float = 0.0   # shadow of our own last output
 
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._trim_thread: threading.Thread | None = None
-
-        self._running = False
+        self._last_heartbeat: float | None = None
+        self._heartbeat_lost = False
+        self._shutting_down = False
 
     # ──────────────────────────────────────────
     # Ingescape input callbacks
     # ──────────────────────────────────────────
 
     def on_start_trim(self, ioType, name, valueType, value, myData):
-        """Impulsion received: begin (or restart) the trim loop."""
+        """Begin an approved trim run; duplicate starts are harmless."""
         print("🎚️  start_trim received — launching trim loop")
         self._launch_trim_thread()
 
     def on_stop_trim(self, ioType, name, valueType, value, myData):
         """Impulsion received: stop the trim loop."""
         print("🛑  stop_trim received — halting trim loop")
-        self._stop_trim_thread()
+        # Never join a worker from an Ingescape callback.
+        with self._lifecycle_lock:
+            self._stop_event.set()
+
+    def on_heartbeat(self, ioType, name, valueType, value, myData):
+        now = time.monotonic()
+        with self._lifecycle_lock:
+            # Latch a missed lease even if the heartbeat returns before the
+            # worker next runs. Recovery alone must never resume trimming.
+            if (self._trim_thread and self._trim_thread.is_alive()
+                    and not self._heartbeat_fresh(now)):
+                self._heartbeat_lost = True
+                self._stop_event.set()
+            self._last_heartbeat = now
+
+    def _heartbeat_fresh(self, now):
+        return (self._last_heartbeat is not None
+                and now - self._last_heartbeat < HEARTBEAT_TIMEOUT)
+
+    def _can_adjust(self, stop_event):
+        with self._lifecycle_lock:
+            if not self._heartbeat_fresh(time.monotonic()):
+                self._heartbeat_lost = True
+                stop_event.set()
+            return not stop_event.is_set()
 
     def on_slip(self, ioType, name, valueType, value, myData):
         """Updated slip/skid value from the aircraft."""
@@ -99,31 +127,54 @@ class RudderTrimAgent:
     # ──────────────────────────────────────────
 
     def _launch_trim_thread(self):
-        """Stop any running trim thread, then start a fresh one."""
-        self._stop_trim_thread()
-        self._stop_event.clear()
-        self._trim_thread = threading.Thread(
-            target=self._trim_loop,
-            daemon=True,
-            name="RudderTrimLoop",
-        )
-        self._trim_thread.start()
+        """Start only after the previous worker has actually exited."""
+        with self._lifecycle_lock:
+            if self._shutting_down:
+                return False
+            if self._trim_thread and self._trim_thread.is_alive():
+                return False
+            if not self._heartbeat_fresh(time.monotonic()):
+                print("Trim start rejected: no fresh TARS heartbeat; approve again after recovery")
+                return False
+            # Each worker owns its cancellation event; never clear an old one.
+            self._stop_event = threading.Event()
+            self._heartbeat_lost = False
+            self._trim_thread = threading.Thread(
+                target=self._trim_loop,
+                args=(self._stop_event,),
+                daemon=True,
+                name="RudderTrimLoop",
+            )
+            self._trim_thread.start()
+            return True
 
     def _stop_trim_thread(self):
-        if self._trim_thread and self._trim_thread.is_alive():
+        with self._lifecycle_lock:
             self._stop_event.set()
-            self._trim_thread.join(timeout=3.0)
-            if self._trim_thread.is_alive():
+            thread = self._trim_thread
+        if thread and thread.is_alive():
+            thread.join(timeout=3.0)
+            if thread.is_alive():
                 print("⚠️  Trim thread did not stop gracefully within 3 s")
+                return False
             else:
                 print("✅  Trim thread stopped")
-        self._trim_thread = None
+        # Keep the reference, including when join times out.
+        return True
 
     # ──────────────────────────────────────────
     # Core trim loop
     # ──────────────────────────────────────────
 
-    def _trim_loop(self):
+    def _trim_loop(self, stop_event):
+        try:
+            self._run_trim_loop(stop_event)
+        finally:
+            stop_event.set()
+            status = "TARS CONNECTION LOST - TRIM STOPPED; APPROVAL REQUIRED" if self._heartbeat_lost else "IDLE"
+            igs.output_set_string("trim_status", status)
+
+    def _run_trim_loop(self, stop_event):
         """
         Continuously adjust trim_rudder to drive slip towards 0.
 
@@ -136,7 +187,7 @@ class RudderTrimAgent:
         stable_since: float | None = None
         stable_announced = False
 
-        while not self._stop_event.is_set():
+        while self._can_adjust(stop_event):
             with self._lock:
                 slip = self.slip
                 control = self.control_rudder
@@ -179,17 +230,20 @@ class RudderTrimAgent:
                     new_trim = max(-TRIM_MAX, min(TRIM_MAX, new_trim))
 
                     if new_trim != trim:
+                        if not self._can_adjust(stop_event):
+                            break
                         igs.output_set_double("trim_rudder", new_trim)
                         with self._lock:
                             self.current_trim = new_trim
 
-            time.sleep(LOOP_INTERVAL)
+            stop_event.wait(LOOP_INTERVAL)
 
         print("🛑  Trim loop exited")
-        igs.output_set_string("trim_status", "IDLE")
 
     def shutdown(self):
-        self._stop_trim_thread()
+        with self._lifecycle_lock:
+            self._shutting_down = True
+        return self._stop_trim_thread()
 
 
 # ──────────────────────────────────────────────
@@ -218,6 +272,7 @@ def main():
     # Inputs
     igs.input_create("start_trim",           igs.IMPULSION_T, None)
     igs.input_create("stop_trim",            igs.IMPULSION_T, None)
+    igs.input_create("tars_heartbeat",       igs.IMPULSION_T, None)
     igs.input_create("slip",                 igs.DOUBLE_T,    None)
     igs.input_create("control_rudder",       igs.DOUBLE_T,    None)
     igs.input_create("trim_rudder_feedback", igs.DOUBLE_T,    None)
@@ -231,6 +286,7 @@ def main():
     # Observe inputs
     igs.observe_input("start_trim",           agent.on_start_trim,           None)
     igs.observe_input("stop_trim",            agent.on_stop_trim,            None)
+    igs.observe_input("tars_heartbeat",       agent.on_heartbeat,            None)
     igs.observe_input("slip",                 agent.on_slip,                 None)
     igs.observe_input("control_rudder",       agent.on_control_rudder,       None)
     igs.observe_input("trim_rudder_feedback", agent.on_trim_rudder_feedback, None)
@@ -241,6 +297,7 @@ def main():
     igs.mapping_add("trim_rudder_feedback", "Aircraft",    "trim_rudder")
     igs.mapping_add("start_trim",           "TARS Agent",  "rudder_trim_start")
     igs.mapping_add("stop_trim",            "TARS Agent",  "rudder_trim_stop")
+    igs.mapping_add("tars_heartbeat",       "TARS Agent",  "rudder_trim_heartbeat")
 
     # Start
     start_with_device_fallback(igs, port)
@@ -250,23 +307,25 @@ def main():
     print("  Outputs: trim_rudder, trim_status")
 
     # ── Signal handling ────────────────────────────────────────────────────
+    shutdown_requested = threading.Event()
+
     def _shutdown(sig, frame):
         print("\n🛑 Rudder Trim Agent interrupted")
-        agent.shutdown()
-        igs.stop()
-        sys.exit(0)
+        shutdown_requested.set()
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
     try:
-        while True:
-            time.sleep(1)
+        while not shutdown_requested.wait(1):
+            pass
     except KeyboardInterrupt:
         pass
     finally:
-        agent.shutdown()
-        igs.stop()
+        if agent.shutdown():
+            igs.stop()
+        # If a native call is stuck, exit the process without tearing down
+        # Ingescape underneath a worker still using it.
         print("Rudder Trim Agent stopped")
 
 

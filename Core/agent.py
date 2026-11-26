@@ -226,19 +226,23 @@ class TarsAgent:
         #------------------------------------------ CREW BRIEFING  ----------------------------------------------------------#
         ###----------------------------------------------------------------------------------------------------------------###
         # CREW BRIEFING Procedure (WANRAM Departure Memo)
-        #self.fsm.add_transition(Transition(
-            #self.states[("IDLE", "Idle", "WAITING")],
-            #self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")],
-            #self.is_started,
-            #action=lambda: self.request_takeoff_clearance_action() if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role in ("performer", "supporter") else self.dummy_action(),
-            #transition_action=lambda: (self.initialize(), igs.output_set_double("session_epoch", time.time()), self.on_speak_action(f"I will now request takeoff clearance to montreal tower on {self.TOWER_FREQUENCY}, runway {self.RUNWAY_NUMBER} for straight out departure.")) if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role == "performer" else self.interrupt_tts()))
-
         self.fsm.add_transition(Transition(
             self.states[("IDLE", "Idle", "WAITING")],
-            self.states[("TAKEOFF", "CAS", "CHECK CLEAR")],
+            self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")],
             self.is_started,
-            transition_action=lambda: self.allow_transition() if self.states[("LINE-UP AND HOLD", "Select Altitude", "PRESET AS CLEARED")].autonomy_role == "performer" else self.is_acked(),
-            action= lambda: self.dummy_action()))
+            action=lambda: self.request_takeoff_clearance_action() if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role in ("performer", "supporter") else self.dummy_action(),
+            transition_action=lambda: (self.initialize(), igs.output_set_double("session_epoch", time.time()), self.on_speak_action(f"I will now request takeoff clearance to montreal tower on {self.TOWER_FREQUENCY}, runway {self.RUNWAY_NUMBER} for straight out departure.")) if self.states[("BEFORE TAKEOFF", "Takeoff clearance", "CONFIRM")].autonomy_role == "performer" else self.interrupt_tts()))
+            # self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")], 
+            # lambda: self.is_started(), 
+            # action=lambda: self.create_interaction_atc("panpan") if self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role in ("supporter", "performer") else self.dummy_action(),
+            # transition_action= lambda: (setattr(self, 'task_approval_status', [ApprovalStatus.NOT_ANSWERED]), self.on_speak_action(f"ENGINE FIRE solved, do you want me to announce PANPAN to Montreal Departure on {self.DEPARTURE_FREQUENCY}? Approve or Deny")) if self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == "performer" else self.dummy_action()))
+        
+        # self.fsm.add_transition(Transition(
+        #     self.states[("IDLE", "Idle", "WAITING")],
+            # self.states[("TAKEOFF", "CAS", "CHECK CLEAR")],
+            # self.is_started,
+            # transition_action=lambda: self.allow_transition() if self.states[("LINE-UP AND HOLD", "Select Altitude", "PRESET AS CLEARED")].autonomy_role == "performer" else self.is_acked(),
+            # action= lambda: self.dummy_action()))
 
         # self.fsm.add_transition(Transition(
         #     self.states[("IDLE", "Idle", "WAITING")],
@@ -527,7 +531,7 @@ class TarsAgent:
             self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "SET SPD MODE")], 
             lambda: self.is_above_800_ft() if self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "SET SPD MODE")].autonomy_role in ("supporter", "performer") else self.is_acked(),
             action=lambda: igs.output_set_string("interaction_message", create_interaction_message(self.INTERACTION_SET_SPD_MODE, "")) if self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "SET SPD MODE")].autonomy_role == "supporter" else self.dummy_action(),
-            transition_action= lambda:  self.arm_speed_mode_send_signal()) if self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "SET SPD MODE")].autonomy_role in ("performer", "supporter") else self.dummy_action()) 
+            transition_action=lambda: self.arm_speed_mode_send_signal() if self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "SET SPD MODE")].autonomy_role in ("performer", "supporter") else self.dummy_action()))
 
         self.fsm.add_transition(Transition(
             self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "SET SPD MODE")], 
@@ -793,7 +797,7 @@ class TarsAgent:
             self.states[("AFTER TAKEOFF", "Checklist", "ORDER START")], 
             self.states[("AFTER TAKEOFF", "LANDING GEAR Handle", "UP")], 
             lambda: self.allow_transition() if self.states[("AFTER TAKEOFF", "Checklist", "ORDER START")].autonomy_role == "performer" else self.is_acked(),
-            lambda: self.check_gear_up_send_signal() if self.states[("AFTER TAKEOFF", "Checklist", "ORDER START")].autonomy_role == "performer" else self.dummy_action()))
+            lambda: self.end_simulation_send_signal()))
         
         self.fsm.add_transition(Transition(
             self.states[("AFTER TAKEOFF", "LANDING GEAR Handle", "UP")], 
@@ -1340,6 +1344,11 @@ class TarsAgent:
                 self.on_speak_action("Landing gear is extended")
                 tars_input = f"Landing gear is extended."
                 igs.output_set_string("interaction_message", create_interaction_message("", tars_input))
+
+    def end_simulation_send_signal(self):
+        """Send signal to end the simulation."""
+        time.sleep(1)
+        igs.output_set_impulsion("end_signal")
     
     def set_flaps_takeoff_send_signal(self):
         """Set flaps to takeoff position. If performer, announce and actuate;
@@ -2099,8 +2108,6 @@ class TarsAgent:
             agent_object.master_caution_i = value
         elif name == "yaw_damper":
             agent_object.yaw_damper_i = value
-        elif name == "autopilot_heading_set":
-            agent_object.autopilot_heading_set_i = value
         elif name == "pax_safety":
             agent_object.pax_safety_i = value
         elif name == "flight_director":
@@ -2355,7 +2362,7 @@ class TarsAgent:
         igs.output_create("speed_mode", igs.DOUBLE_T, None)  # Mustang/airspeedmach
         igs.output_create("heading_mode", igs.DOUBLE_T, None)  # Mustang/heading
         igs.output_create("autopilot_master", igs.DOUBLE_T, None)  # 0 is off, 1 is FD 2 is AP + FD
-        igs.output_create("autopilot_heading_set", igs.DOUBLE_T, None)  # 0 to 360
+        igs.output_create("heading_sel", igs.INTEGER_T, None)  # 0 to 360
         igs.output_create("autopilot_state", igs.DOUBLE_T, None)  # need to understand this seems to be an integer that represents the state of the autopilot
         igs.output_create("yaw_damper", igs.DOUBLE_T, None)  # 0 is off, 1 is on
         igs.output_create("flaps", igs.DOUBLE_T, None)  # 0.0 = retracted, 0.5 = 15° takeoff, 1.0 = full
@@ -2363,6 +2370,7 @@ class TarsAgent:
         igs.output_create("trim_rudder", igs.DOUBLE_T, None)  # -1.0 to 1.0 but can go beyond that programmatically
         igs.output_create("rudder_trim_start", igs.IMPULSION_T, None)  # Signal RudderTrimAgent to begin trimming
         igs.output_create("rudder_trim_stop", igs.IMPULSION_T, None)   # Signal RudderTrimAgent to stop trimming
+        igs.output_create("rudder_trim_heartbeat", igs.IMPULSION_T, None)
         igs.output_create("request_takeoff_clearance", igs.INTEGER_T, None)  # Int (delay s) to request takeoff clearance
         igs.output_create("declare_mayday", igs.IMPULSION_T, None)  # Impulsion to declare mayday
         igs.output_create("declare_pan", igs.IMPULSION_T, None)  # Impulsion to declare pan
@@ -2436,7 +2444,6 @@ class TarsAgent:
         igs.input_create("fuel_boost_l", igs.DOUBLE_T, None)  # 0 is off, 1 is on
         igs.input_create("fuel_boost_r", igs.DOUBLE_T, None)  # 0 is off, 1 is on
         igs.input_create("test_knob", igs.DOUBLE_T, None)  # 0 to 11 for each test position
-        igs.input_create("autopilot_heading_set", igs.DOUBLE_T, None)  # 0 to 360
         igs.input_create("yaw_damper", igs.DOUBLE_T, None)  # 0 is off, 1 is on
         igs.input_create("l_ign_switch", igs.DOUBLE_T, None)  # 0 is off, 1 is on
         igs.input_create("r_ign_switch", igs.DOUBLE_T, None)  # 0 is off, 1 is on
@@ -2523,7 +2530,6 @@ class TarsAgent:
         igs.observe_input("fuel_boost_l", self.double_input_callback, self.agent)  # 0 is off, 1 is on
         igs.observe_input("fuel_boost_r", self.double_input_callback, self.agent)  # 0 is off, 1 is on
         igs.observe_input("test_knob", self.double_input_callback, self.agent)  # 0 to 11 for each test position
-        igs.observe_input("autopilot_heading_set", self.double_input_callback, self.agent)  # 0 to 360
         igs.observe_input("yaw_damper", self.double_input_callback, self.agent)  # 0 is off, 1 is on
         igs.observe_input("l_gen_switch", self.double_input_callback, self.agent)  # 0 is reset, 1 is off 2 is on
         igs.observe_input("r_gen_switch", self.double_input_callback, self.agent)  # 0 is reset, 1 is off 2 is on
@@ -2594,7 +2600,6 @@ class TarsAgent:
         igs.mapping_add("fuel_boost_l", "Aircraft", "fuel_boost_l")
         igs.mapping_add("fuel_boost_r", "Aircraft", "fuel_boost_r")
         igs.mapping_add("test_knob", "Aircraft", "test_knob")
-        igs.mapping_add("autopilot_heading_set", "Aircraft", "autopilot_heading_set")
         igs.mapping_add("yaw_damper", "Aircraft", "yaw_damper")
         igs.mapping_add("l_ign_switch", "Aircraft", "l_ign_switch")
         igs.mapping_add("r_ign_switch", "Aircraft", "r_ign_switch")
@@ -2865,7 +2870,7 @@ class TarsAgent:
         #igs.output_set_string("current_task_value", "")
         #igs.output_set_string("current_task_autonomy_role", "")
         #igs.output_set_string("current_task_human_role", "")
-        igs.output_set_impulsion("end_signal")
+        #igs.output_set_impulsion("end_signal")
 
     def interrupt_tts(self):
         """Stop current TTS playback then immediately unmute so future requests work."""
@@ -2944,8 +2949,8 @@ class TarsAgent:
 
         # 2. Set heading bug to 237° if not already set
         if self.RUNWAY_HEADING is not None:
-            if self.agent.autopilot_heading_set_i is None or abs(self.agent.autopilot_heading_set_i - self.RUNWAY_HEADING) > 1:
-                igs.output_set_double("autopilot_heading_set", self.RUNWAY_HEADING)
+            if self.agent.heading_sel_i is None or abs(self.agent.heading_sel_i - self.RUNWAY_HEADING) > 1:
+                igs.output_set_int("heading_sel", int(round(self.RUNWAY_HEADING)) % 360)
 
         # 3. Arm heading (HDG) mode if not already on
         if not self.is_heading_mode_on():
@@ -2984,14 +2989,14 @@ class TarsAgent:
         elif self.states[("ENG FAILURE DURING TAKEOFF", "Autopilot", "SET HDG MODE")].autonomy_role == "performer":
             self.on_speak_action(f"I am arming autopilot heading mode to {self.RUNWAY_HEADING} degrees")
             if self.heading_mode == 2:
-                if self.agent.autopilot_heading_set_i is not None and self.RUNWAY_HEADING is not None and abs(self.agent.autopilot_heading_set_i - self.RUNWAY_HEADING) > 1:
-                    igs.output_set_double("autopilot_heading_set", self.RUNWAY_HEADING)
+                if self.agent.heading_sel_i is not None and self.RUNWAY_HEADING is not None and abs(self.agent.heading_sel_i - self.RUNWAY_HEADING) > 1:
+                    igs.output_set_int("heading_sel", int(round(self.RUNWAY_HEADING)) % 360)
                 return  # Already armed
             if self.flight_director_mode == 2:
                 print("Flight Director is already in AP+FD mode, cannot arm heading mode.")
                 return
-            if self.agent.autopilot_heading_set_i is not None and self.RUNWAY_HEADING is not None and abs(self.agent.autopilot_heading_set_i - self.RUNWAY_HEADING) > 1:
-                igs.output_set_double("autopilot_heading_set", self.RUNWAY_HEADING)
+            if self.agent.heading_sel_i is not None and self.RUNWAY_HEADING is not None and abs(self.agent.heading_sel_i - self.RUNWAY_HEADING) > 1:
+                igs.output_set_int("heading_sel", int(round(self.RUNWAY_HEADING)) % 360)
             igs.output_set_double("heading_mode", 1.0)  # Arm heading mode
             self.on_speak_action(f"Heading mode armed to {self.RUNWAY_HEADING} degrees.")
             msg = create_interaction_message("", f"Heading mode armed to {self.RUNWAY_HEADING} degrees.")
@@ -3046,12 +3051,12 @@ class TarsAgent:
         self.on_speak_action("Do you want me to set the heading and altitude following ATC vectors?")
     
     def set_heading_action(self):
-        if self.agent.autopilot_heading_set_i is not None and self.VECTOR_HEADING is not None and self.agent.heading_i is not None:
+        if self.agent.heading_sel_i is not None and self.VECTOR_HEADING is not None and self.agent.heading_i is not None:
             target = self.VECTOR_HEADING
             current_hdg = self.agent.heading_i
             # Step 1: nudge ±1° to force autopilot into the correct turn direction
             nudge = current_hdg + (1.0 if self.VECTOR_TURN_DIRECTION == "right" else -1.0)
-            igs.output_set_double("autopilot_heading_set", nudge % 360)
+            igs.output_set_int("heading_sel", int(round(nudge % 360)) % 360)
             self._sleep(0.5)
             # Step 2: set half-bearing for a smoother arc
             # Compute angular difference respecting turn direction
@@ -3059,10 +3064,10 @@ class TarsAgent:
             if self.VECTOR_TURN_DIRECTION == "left":
                 diff = diff - 360 if diff > 0 else diff  # force negative
             half_brg = (current_hdg + diff / 2) % 360
-            igs.output_set_double("autopilot_heading_set", half_brg)
+            igs.output_set_int("heading_sel", int(round(half_brg)) % 360)
             self._sleep(1)
             # Step 3: set final target heading
-            igs.output_set_double("autopilot_heading_set", target)
+            igs.output_set_int("heading_sel", int(round(target)) % 360)
             msg = create_interaction_message("", f"Heading set to {target}°.")
             igs.output_set_string("interaction_message", msg)
             self.on_speak_action("heading set")
@@ -3605,9 +3610,9 @@ class TarsAgent:
         role = self.states[("LINE-UP AND HOLD", "Winds", "CHECK")].autonomy_role
         metar_header = f"WIND REPORT:\n\nMETAR: {metar_str}\nRMK CU OVC BASE 002 TOPS 050 MSL CI BASE 250 TOP 270 DRY RWY"
         wind_data = (
-            f"WIND {wind_dir_mag:03d}° (mag) / {int(wind_mag):02d} kt\n"
-            f"Crosswind Component: {crosswind_kt:.1f} kt from the {side} < Max Crosswind (25 knots)\n"
-            f"Headwind Component: {headwind_kt:.1f} kt"
+            f"WIND {wind_dir_mag:03d} degrees at {int(wind_mag):02d} knots"
+            #f"Crosswind Component: {crosswind_kt:.1f} kt from the {side} < Max Crosswind (25 knots)\n"
+            #f"Headwind Component: {headwind_kt:.1f} kt"
         )
 
         if role == "performer":
@@ -3624,7 +3629,7 @@ class TarsAgent:
                 callout = f"Wind report from METAR: {wind_dir_speech} degrees at {int(wind_mag)} knots"
             self.on_speak_action(callout)
         else:  # supporter
-            supporter_data = "Max crosswind for this aircraft type: 25 knots"
+            supporter_data = f"WIND {wind_dir_mag:03d} degrees at {int(wind_mag):02d} knots"
             msg = create_interaction_message(
                 metar_header, supporter_data,
                 left_button="LISTEN TO ATIS",
@@ -4073,7 +4078,7 @@ class TarsAgent:
     
     # Alert Messages
     def get_alert_engine_fire(self) -> str:
-        return f"Failure detected: {self.engine_side} ENGINE FIRE"
+        return f"Failure detected: {self.engine_failed_side} ENGINE FIRE"
 
     # ===================================================================
     # End of String - String Database for display on the GUI
