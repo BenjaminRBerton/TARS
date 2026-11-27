@@ -258,7 +258,7 @@ def integer_input_callback(io_type, name, value_type, value, my_data):
                 if interruptible_sleep(value):
                     print("🚫 declare_mayday: initial delay cancelled by Reset")
                     return
-                agent_object.speech_output_o = f"C-POLY-Montreal-Tower,-roger-Mayday.-Continue-runway-heading.-You-are-cleared-to-return-to-runway-{active_runway}-to-land.-Emergency-vehicles-are-standing-by."
+                agent_object.speech_output_o = f"C-POLY Montreal-Tower,-roger-Mayday.-Continue-runway-heading.-You-are-cleared-to-return-to-runway-{active_runway}-to-land.-Emergency-vehicles-are-standing-by."
                 play_audio_async(_MAYDAY_AUDIO.get(active_runway, _MAYDAY_AUDIO["24R"]))
             elif name == "declare_panpan":
                 print(f"📡 Received: {name} with delay={value}s (runway={active_runway})")
