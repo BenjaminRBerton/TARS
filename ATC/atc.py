@@ -378,7 +378,7 @@ if __name__ == "__main__":
     igs.observe_input("custom_speech", string_input_callback, agent)
     igs.observe_input("runway_number", string_input_callback, agent)
 
-    igs.mapping_add("request_takeoff_clearance", "TARS_Agent", "request_takeoff_clearance")
+    # igs.mapping_add("request_takeoff_clearance", "TARS_Agent", "request_takeoff_clearance")
     igs.mapping_add("runway_number", "TARS_Agent", "runway_number")
     igs.log_set_console(True)
     igs.log_set_console_level(igs.LOG_INFO)

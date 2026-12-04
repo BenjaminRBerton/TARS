@@ -15,6 +15,7 @@ from Core.fsm import FiniteStateMachine, State, Transition
 from Core.speech_commands import match_all_commands
 from Core.message_protocol import encode_state_to_json, create_alert_message, create_interaction_message
 from Core.igs_utils import start_with_device_fallback
+from Core.participant_csv_mapping import PARTICIPANT_CSV_MAPPING
 import csv
 import re
 import soundfile as sf
@@ -1790,18 +1791,19 @@ class TarsAgent:
     
     def is_throttle_idle(self):
         if self.engine_failed_side == "Left":
-            if self.agent.l_throttle_i is not None and self.agent.l_throttle_i == 0:
+            if self.agent.l_throttle_i is not None and self.agent.l_throttle_i <= 0.3:
                 return True
-            elif self.agent.r_throttle_i is not None and self.agent.r_throttle_i == 0:
+            elif self.agent.r_throttle_i is not None and self.agent.r_throttle_i <= 0.3:
                 msg = create_interaction_message("", "ALERT: Right throttle lever moved to idle instead of Left!")
                 igs.output_set_string("interaction_message", msg)
         elif self.engine_failed_side == "Right":
-            if self.agent.r_throttle_i is not None and self.agent.r_throttle_i == 0:
+            if self.agent.r_throttle_i is not None and self.agent.r_throttle_i <= 0.3:
                 return True
-            elif self.agent.l_throttle_i is not None and self.agent.l_throttle_i == 0:
+            elif self.agent.l_throttle_i is not None and self.agent.l_throttle_i <= 0.3:
                 msg = create_interaction_message("", "ALERT: Left throttle lever moved to idle instead of Right!")
                 igs.output_set_string("interaction_message", msg)
-        elif self.agent.l_throttle_i is not None and self.agent.l_throttle_i == 0 or self.agent.r_throttle_i == 0:
+        elif ((self.agent.l_throttle_i is not None and self.agent.l_throttle_i <= 0.3)
+              or (self.agent.r_throttle_i is not None and self.agent.r_throttle_i <= 0.3)):
             return True
         return False
     
@@ -2160,6 +2162,13 @@ class TarsAgent:
         elif name == "load_csv":
             # Reload all task allocation states from a new CSV file
             import os
+            value = value.strip() if value else ""
+            if value.isdecimal():
+                participant_csv = PARTICIPANT_CSV_MAPPING.get(value)
+                if participant_csv is None:
+                    print(f"load_csv rejected: unknown participant selection '{value}'")
+                    return
+                value = participant_csv
             # Append .csv extension if not already present (allows sending bare condition names)
             if value and not value.lower().endswith('.csv'):
                 value = value + '.csv'
@@ -2486,7 +2495,7 @@ class TarsAgent:
         igs.input_create("force_state_jump", igs.STRING_T, None)  # Force jump to specific state (from UI clicks)
         igs.input_create("countdown_complete", igs.IMPULSION_T, None)  # Countdown timer reached zero
         igs.input_create("update_allocation", igs.STRING_T, None)  # Briefing role-allocation update (JSON list)
-        igs.input_create("load_csv", igs.STRING_T, None)  # Reload all states from a new CSV filename
+        igs.input_create("load_csv", igs.STRING_T, None)  # Participant selection ("1" = P02), CSV filename, or condition name
         igs.input_create("tars_reliable", igs.BOOL_T, None)  # Toggle TARS reliability (True=real data, False=inverted/unreliable)
         igs.input_create("failure_type", igs.STRING_T, None)  # Failure mode: "winds", "altitude", "flaps"
         igs.output_create("tars_reliable", igs.BOOL_T, None)  # Passthrough: mirrors tars_reliable input
