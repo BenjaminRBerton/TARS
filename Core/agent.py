@@ -414,7 +414,8 @@ class TarsAgent:
         self.fsm.add_transition(Transition(
             self.states[("TAKEOFF", "\"Airspeed's alive\"", "ANNOUNCE")], 
             self.states[("TAKEOFF", "\"70 kts\"", "ANNOUNCE")], 
-            lambda: self.is_airspeed_alive() if self.states[("TAKEOFF", "\"Airspeed's alive\"", "ANNOUNCE")].autonomy_role in ("performer", "supporter") else self.is_acked(),
+            # Keep speed-triggered callouts moving even when the human announces airspeed alive.
+            self.is_airspeed_alive,
             action= lambda: self.check_seventy_kts_send_signal() if self.states[("TAKEOFF", "\"70 kts\"", "ANNOUNCE")].autonomy_role in ("performer", "supporter") else self.dummy_action(),
             transition_action=lambda: self.on_speak_action(self.states[("TAKEOFF", "\"Airspeed's alive\"", "ANNOUNCE")].callout) if self.states[("TAKEOFF", "\"Airspeed's alive\"", "ANNOUNCE")].autonomy_role == "performer" else self.dummy_action()))
         
@@ -575,7 +576,7 @@ class TarsAgent:
         self.fsm.add_transition(Transition(
             self.states[("ENG FAILURE DURING TAKEOFF", "Check", "SAFE ALTITUDE REACHED")],
             self.states[("ENG FAILURE DURING TAKEOFF", "Altitude", "CHECK 1500ft AGL")],
-            lambda: self.is_acked() if not self.states[("ENG FAILURE DURING TAKEOFF", "Check", "SAFE ALTITUDE REACHED")].autonomy_role else False,
+            lambda: self.is_baseline_allocation() and self.is_acked(),
             action=lambda: self._run_check_with_live_updates(self.check_1500_ft_send_signal, ("ENG FAILURE DURING TAKEOFF", "Altitude", "CHECK 1500ft AGL")),
             transition_action=lambda: self.dummy_action()))
         
@@ -611,7 +612,7 @@ class TarsAgent:
         self.fsm.add_transition(Transition(
             self.states[("ENGINE FIRE", "Illuminated ENGINE FIRE Switch", "LIFT COVER AND PUSH")],
             self.states[("ENGINE FIRE", "Checklist", "ORDER START")],
-            lambda: self.is_acked() if not self.states[("ENGINE FIRE", "Illuminated ENGINE FIRE Switch", "LIFT COVER AND PUSH")].autonomy_role else False,
+            lambda: self.is_baseline_allocation() and self.is_acked(),
             action=lambda: self.dummy_action()))
 
         
@@ -647,7 +648,8 @@ class TarsAgent:
         self.fsm.add_transition(Transition(
             self.states[("ENG FAILURE DURING TAKEOFF", "ATC", "CONTACT")], 
             self.states[("ENGINE FIRE", "Checklist", "ORDER START")], 
-            lambda: self.is_allowed() and self.states[("ENGINE FIRE", "Checklist", "ORDER START")].autonomy_role == "performer" or self.is_acked() and self.states[("ENGINE FIRE", "Checklist", "ORDER START")].autonomy_role == "supporter" or self.is_acked() and self.states[("ENGINE FIRE", "Checklist", "ORDER START")].autonomy_role == None,
+            # Approval belongs to the Mayday task, regardless of who starts the next checklist.
+            lambda: self.is_allowed() if self.states[("ENG FAILURE DURING TAKEOFF", "ATC", "CONTACT")].autonomy_role == "performer" else self.is_acked(),
             action=lambda: self.on_speak_action(self.states[("ENGINE FIRE", "Checklist", "ORDER START")].callout) if self.states[("ENGINE FIRE", "Checklist", "ORDER START")].autonomy_role == "performer" else self.dummy_action(),
             transition_action=lambda: (self.contact_atc_action("mayday"), setattr(self, "task_approval_status", [ApprovalStatus.NOT_ANSWERED])) if self.states[("ENG FAILURE DURING TAKEOFF", "ATC", "CONTACT")].autonomy_role == "performer" else self.dummy_action()))
         
@@ -663,7 +665,7 @@ class TarsAgent:
         self.fsm.add_transition(Transition(
             self.states[("ENG FAILURE DURING TAKEOFF", "ATC", "CONTACT")], 
             self.states[("ENG FAILURE DURING TAKEOFF", "ATC", "READBACK")], 
-            lambda: self.is_acked() if not self.states[("ENG FAILURE DURING TAKEOFF", "ATC", "CONTACT")].autonomy_role else False,
+            lambda: self.is_baseline_allocation() and self.is_acked(),
             action=lambda: self.dummy_action()))
 
         self.fsm.add_transition(Transition(
@@ -733,11 +735,12 @@ class TarsAgent:
             action=lambda: self.create_interaction_atc("panpan") if self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role in ("supporter", "performer") else self.dummy_action(),
             transition_action= lambda: (setattr(self, 'task_approval_status', [ApprovalStatus.NOT_ANSWERED]), self.on_speak_action(f"ENGINE FIRE solved, do you want me to announce PANPAN to Montreal Departure on {self.DEPARTURE_FREQUENCY}? Approve or Deny")) if self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == "performer" else self.dummy_action()))
         
-        # if PANPAN not accepted, skip to AFTER TAKEOFF
+        # Human-led PANPAN with TARS support completes on acknowledgment;
+        # a denied TARS announcement also skips directly to AFTER TAKEOFF.
         self.fsm.add_transition(Transition(
             self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")],
             self.states[("AFTER TAKEOFF", "Checklist", "ORDER START")],
-            lambda: self.is_denied() and self.states[("AFTER TAKEOFF", "Checklist", "ORDER START")].autonomy_role == "performer" or self.is_acked() and self.states[("AFTER TAKEOFF", "Checklist", "ORDER START")].autonomy_role == "supporter" or self.is_acked() and self.states[("AFTER TAKEOFF", "Checklist", "ORDER START")].autonomy_role == None,
+            lambda: (self.is_denied() if self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == "performer" else self.is_acked() if self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == "supporter" else False),
             self.dummy_action,
             transition_action=lambda: ((self.on_speak_action("Action denied"), setattr(self, 'task_approval_status', [ApprovalStatus.NOT_ANSWERED]))[0] if self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == "performer" else self.dummy_action())))
         
@@ -745,42 +748,36 @@ class TarsAgent:
         self.fsm.add_transition(Transition(
             self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")], 
             self.states[("DECLARE PANPAN", "ATC", "READBACK")],
-            self.is_allowed,
+            lambda: self.is_allowed() if self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == "performer" else self.is_acked() if not self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role else False,
             lambda: self.send_vector_signals(),
             transition_action=lambda: self.contact_atc_action("panpan") if self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role in ("supporter", "performer") else self.dummy_action()))
 
         self.fsm.add_transition(Transition(
-            self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")], 
-            self.states[("DECLARE PANPAN", "ATC", "READBACK")],
-            lambda: self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == "" and self.is_acked() or self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == None and self.is_acked(),
-            lambda: self.dummy_action()))
-        
-        self.fsm.add_transition(Transition(
             self.states[("DECLARE PANPAN", "ATC", "READBACK")], 
             self.states[("DECLARE PANPAN", "Heading", "SET ACCORDINGLY")], 
-            lambda: self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == "" and self.is_acked() or self.states[("DECLARE PANPAN", "ATC", "ANNOUNCE PANPAN AND REQUEST VECTOR")].autonomy_role == None and self.is_acked(),
-            action=lambda: self.dummy_action()))
+            lambda: not self.has_vector_performer() and self.is_acked(),
+            action=lambda: igs.output_set_string("interaction_message", create_interaction_message(self.get_interaction_set_heading(), ""))))
 
         self.fsm.add_transition(Transition(
             self.states[("DECLARE PANPAN", "ATC", "READBACK")], 
             self.states[("DECLARE PANPAN", "Heading", "SET ACCORDINGLY")], 
-            lambda: self.is_denied(),
+            lambda: self.has_vector_performer() and self.is_denied(),
             action=lambda: igs.output_set_string("interaction_message", create_interaction_message(self.get_interaction_set_heading(), "")),
-            transition_action=lambda: (self.on_speak_action("Action denied"), setattr(self, 'follow_vectors_status', [ApprovalStatus.DENIED])) if self.states[("DECLARE PANPAN", "Heading", "SET ACCORDINGLY")].autonomy_role == "performer" else self.dummy_action()))
+            transition_action=lambda: (self.on_speak_action("Action denied"), setattr(self, 'follow_vectors_status', [ApprovalStatus.DENIED]))))
 
         self.fsm.add_transition(Transition(
             self.states[("DECLARE PANPAN", "ATC", "READBACK")], 
             self.states[("DECLARE PANPAN", "Heading", "SET ACCORDINGLY")], 
-            lambda: self.is_allowed(),
+            lambda: self.has_vector_performer() and self.is_allowed(),
             action=lambda: self.set_heading_action() if self.states[("DECLARE PANPAN", "Heading", "SET ACCORDINGLY")].autonomy_role == "performer" else self.dummy_action(),
-            transition_action=lambda: self.on_speak_action(f"I am setting heading to {self.VECTOR_HEADING} degrees.") if self.states[("DECLARE PANPAN", "Heading", "SET ACCORDINGLY")].autonomy_role == "performer" else self.dummy_action()))
+            transition_action=lambda: (setattr(self, 'follow_vectors_status', [ApprovalStatus.APPROVED]), self.on_speak_action(f"I am setting heading to {self.VECTOR_HEADING} degrees.") if self.states[("DECLARE PANPAN", "Heading", "SET ACCORDINGLY")].autonomy_role == "performer" else self.dummy_action())))
         
         self.fsm.add_transition(Transition(
             self.states[("DECLARE PANPAN", "Heading", "SET ACCORDINGLY")], 
             self.states[("DECLARE PANPAN", "Altitude", "SET ACCORDINGLY")], 
             lambda: self.is_heading_set() if self.states[("DECLARE PANPAN", "Heading", "SET ACCORDINGLY")].autonomy_role in ("supporter", "performer") else self.is_acked(),
             action=lambda: igs.output_set_string("interaction_message", create_interaction_message(self.INTERACTION_SET_ALTITUDE, "")) if self.states[("DECLARE PANPAN", "Altitude", "SET ACCORDINGLY")].autonomy_role in ("supporter", "performer") else self.dummy_action(),
-            transition_action=lambda: self.set_altitude_action_vectors() if self.states[("DECLARE PANPAN", "Altitude", "SET ACCORDINGLY")].autonomy_role == "performer" and getattr(self, 'task_approval_status', [ApprovalStatus.APPROVED]) else self.dummy_action()))
+            transition_action=lambda: self.set_altitude_action_vectors() if self.states[("DECLARE PANPAN", "Altitude", "SET ACCORDINGLY")].autonomy_role == "performer" and self.follow_vectors_status[0] == ApprovalStatus.APPROVED else self.dummy_action()))
         
         ###----------------------------------------------------------------------------------------------------------------###
         #------------------------------------------- AFTER TAKEOFF Transitions ----------------------------------------------#
@@ -1234,6 +1231,13 @@ class TarsAgent:
         """Check if current task is denied"""
         return self.task_approval_status[0] == ApprovalStatus.DENIED
     
+    def is_baseline_allocation(self):
+        """Manual procedure selection applies only when the entire allocation is human-only.
+
+        Read live roles so CSV reloads and briefing updates take effect immediately.
+        """
+        return not any(state.autonomy_role for state in self.states.values())
+
     def is_acked(self):
         # Don't reset the flag here - it should persist until state changes
         # The flag will be reset by the FSM after successful transition
@@ -3055,9 +3059,17 @@ class TarsAgent:
         igs.output_set_impulsion("rudder_trim_start")
         self.task_approval_status[0] = ApprovalStatus.NOT_ANSWERED
 
+    def has_vector_performer(self):
+        return any(self.states[("DECLARE PANPAN", task, "SET ACCORDINGLY")].autonomy_role == "performer"
+                   for task in ("Heading", "Altitude"))
+
     def send_vector_signals(self):
-        igs.output_set_string("interaction_message", create_interaction_message("",self.get_vectors_prompt(), left_button="DENY", right_button="APPROVE"))
-        self.on_speak_action("Do you want me to set the heading and altitude following ATC vectors?")
+        self.follow_vectors_status = [ApprovalStatus.NOT_ANSWERED]
+        if self.has_vector_performer():
+            igs.output_set_string("interaction_message", create_interaction_message("", self.get_vectors_prompt(), left_button="DENY", right_button="APPROVE"))
+            self.on_speak_action("Do you want me to follow ATC vectors for my assigned heading or altitude tasks?")
+        else:
+            igs.output_set_string("interaction_message", create_interaction_message("Read back ATC vectors, then acknowledge.", self.get_vectors_prompt()))
     
     def set_heading_action(self):
         if self.agent.heading_sel_i is not None and self.VECTOR_HEADING is not None and self.agent.heading_i is not None:
@@ -3231,7 +3243,8 @@ class TarsAgent:
                 else:
                     print("🛑 ATC communication interrupted")
             
-            self.task_approval_status[0] = ApprovalStatus.NOT_ANSWERED  # Reset for next use
+            # The FSM consumes approvals. This background worker must not clear
+            # a newer approval for following vectors or another task.
             print("✅ ATC communication completed")
             
         except SessionReset:
@@ -4006,11 +4019,16 @@ class TarsAgent:
     def get_vectors_prompt(self) -> str:
         turn = self.VECTOR_TURN_DIRECTION  # 'right' or 'left'
         runway = self.RUNWAY_NUMBER or "24R"
-        return (
+        message = (
             f"ATC has instructed to turn {turn} heading {self.VECTOR_HEADING} degrees, "
             f"descend and maintain {self.VECTOR_ALTITUDE} feet. "
-            f"Expect ILS approach runway {runway}.\n\nDo you want me to set the heading and altitude?"
+            f"Expect ILS approach runway {runway}."
         )
+        assigned = [task.lower() for task in ("Heading", "Altitude")
+                    if self.states[("DECLARE PANPAN", task, "SET ACCORDINGLY")].autonomy_role == "performer"]
+        if assigned:
+            message += f"\n\nDo you want me to set the {' and '.join(assigned)}?"
+        return message
     # Display Messages
     INTERACTION_DISPLAY_TRIM_RUDDER = "Adjusting rudder trim for single-engine operation"
     INTERACTION_DISPLAY_ALARM = "Alarm: Engine Fire"

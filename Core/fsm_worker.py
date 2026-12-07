@@ -223,13 +223,12 @@ class FSMWorker:
                 if t is None:  # Skip None transitions
                     continue
                 if t.from_state == fsm.current_state:
-                    # BASELINE mode: block cross-procedure transitions
-                    # When autonomy_role is None/"" on BOTH sides, pilot must switch procedures manually via tab
-                    # If either state has an autonomy_role, TARS is involved and the transition is allowed
+                    # Only a fully human-only allocation uses manual procedure tabs.
+                    # Custom allocations can have adjacent human-only tasks across
+                    # a procedure boundary and must still evaluate their conditions.
                     if (not self.force_override
                             and t.from_state.procedure != t.to_state.procedure
-                            and not t.from_state.autonomy_role
-                            and not t.to_state.autonomy_role
+                            and self.agent.is_baseline_allocation()
                             and t.from_state.procedure not in ('IDLE', 'FINISHED')
                             and t.to_state.procedure not in ('IDLE', 'FINISHED')):
                         continue
